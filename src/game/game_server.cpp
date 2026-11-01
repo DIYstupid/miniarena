@@ -23,31 +23,40 @@ GameServer::~GameServer() {
 }
 
 void GameServer::start() {
-    initStorage();
-    initBusiness();
-    registerHandlers();
-    initNetwork();
-
-    // Start IO loops
-    for (auto& loop : io_loops_) {
-        std::thread([&loop = loop]() { loop->run(); }).detach();
+    if (started_) throw std::logic_error("GameServer already started");
+    if (config_.io_threads <= 0 || config_.match_interval_ms <= 0)
+        throw std::invalid_argument("Invalid server thread/timer configuration");
+    started_ = true;
+    try {
+        initStorage();
+        initBusiness();
+        registerHandlers();
+        initNetwork();
+        lobby_.start(std::chrono::milliseconds(config_.match_interval_ms), [this] {
+            matcher_->tryMatch(0);
+            sessions_->cleanupExpired();
+        });
+        for (auto& loop : io_loops_) loop->start();
+        acceptor_->start();
+        spdlog::info("GameServer started on port {}", acceptor_->port());
+    } catch (...) {
+        stop();
+        throw;
     }
-
-    // Start acceptor
-    acceptor_->start();
-
-    // Start timer thread
-    running_ = true;
-    timer_thread_ = std::thread(&GameServer::timerLoop, this);
-
-    spdlog::info("GameServer started on port {}", acceptor_->port());
 }
 
 void GameServer::stop() {
-    running_ = false;
-    if (timer_thread_.joinable()) timer_thread_.join();
+    if (!started_) return;
+    // Stop producers before draining the sole owner of business state.
     if (acceptor_) acceptor_->stop();
     for (auto& loop : io_loops_) loop->stop();
+    lobby_.stop();
+    // Worker callbacks can only post; a stopped lobby rejects them.
+    if (battle_mgr_) battle_mgr_->stop();
+    acceptor_.reset();
+    io_loops_.clear();
+    conn_to_loop_.clear();
+    started_ = false;
 }
 
 void GameServer::initStorage() {
@@ -87,12 +96,15 @@ void GameServer::initBusiness() {
         if (s) sendResponse(s->conn_id, msg_id, payload);
     });
 
-    // Wire battle send callback
+    // Worker never dereferences a lobby-owned Session.
     battle_mgr_->setSendCallback([this](PlayerId player_id, uint32_t msg_id,
                                          const std::string& payload) {
-        auto* s = sessions_->getByPlayer(player_id);
-        if (s) sendResponse(s->conn_id, msg_id, payload);
+        lobby_.post([this, player_id, msg_id, payload] {
+            auto* s = sessions_->getByPlayer(player_id);
+            if (s) sendResponse(s->conn_id, msg_id, payload);
+        });
     });
+    battle_mgr_->start();
 }
 
 void GameServer::initNetwork() {
@@ -108,21 +120,24 @@ void GameServer::initNetwork() {
                 std::lock_guard<std::mutex> lock(conn_mutex_);
                 conn_to_loop_[conn_id] = loop_ptr;
             }
-            for (auto& f : frames) {
-                router_->dispatch(conn_id, f);
-            }
+            lobby_.post([this, conn_id, frames = std::move(frames)] {
+                for (const auto& frame : frames) router_->dispatch(conn_id, frame);
+            });
         });
         loop->setDisconnectCallback([this](ConnectionId conn_id) {
             {
                 std::lock_guard<std::mutex> lock(conn_mutex_);
                 conn_to_loop_.erase(conn_id);
             }
-            auto* s = sessions_->getByConn(conn_id);
-            if (!s) return;
-            sessions_->markDisconnected(conn_id);
-            if (s->state == SessionState::IN_BATTLE && s->current_room > 0) {
-                battle_mgr_->onPlayerDisconnect(s->player_id, s->current_room);
-            }
+            lobby_.post([this, conn_id] {
+                auto* s = sessions_->getByConn(conn_id);
+                if (!s) return;
+                const bool in_battle = s->state == SessionState::IN_BATTLE;
+                const auto player = s->player_id;
+                const auto room = s->current_room;
+                sessions_->markDisconnected(conn_id);
+                if (in_battle && room > 0) battle_mgr_->onPlayerDisconnect(player, room);
+            });
         });
     }
 
@@ -253,8 +268,7 @@ void GameServer::registerHandlers() {
         room->playerReady(s->player_id);
 
         // If all ready, start battle
-        if (room->allReady()) {
-            room->startBattle();
+        if (room->startBattle()) {
             battle_mgr_->startBattle(room, sessions_.get());
 
             miniarena::BattleStartNotify notify;
@@ -347,15 +361,6 @@ void GameServer::registerHandlers() {
             }
         }
     });
-}
-
-void GameServer::timerLoop() {
-    while (running_) {
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(config_.match_interval_ms));
-        matcher_->tryMatch(0);
-        sessions_->cleanupExpired();
-    }
 }
 
 void GameServer::sendResponse(ConnectionId conn_id, uint32_t msg_id,

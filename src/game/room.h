@@ -37,7 +37,9 @@ public:
 
     // --- State transitions ---
     void startLoading();
-    void startBattle();  // P4
+    // Returns true only for the transition into RUNNING.
+    // Caller must serialize access and start the worker only on success.
+    bool startBattle();
     void endBattle();    // P4
     void destroy();
 

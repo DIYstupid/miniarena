@@ -1,5 +1,6 @@
 # Game logic library - room, tick, battle, match, session
 add_library(miniarena_game STATIC
+    lobby_executor.cpp
     session_manager.cpp
     room.cpp
     room_manager.cpp

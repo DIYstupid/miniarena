@@ -20,30 +20,28 @@ Acceptor::~Acceptor() {
 }
 
 void Acceptor::start() {
-    running_ = true;
-    thread_ = std::thread(&Acceptor::run, this);
-}
-
-void Acceptor::stop() {
-    running_ = false;
-    if (thread_.joinable()) {
-        thread_.join();
-    }
-}
-
-void Acceptor::run() {
+    if (thread_.joinable()) throw std::logic_error("Acceptor already started");
+    // Bind synchronously: startup errors propagate to GameServer::start().
     listen_sock_ = Socket::createTcp();
     listen_sock_.setReuseAddr();
     listen_sock_.bind(port_);
     listen_sock_.listen();
-
-    // Resolve actual port (needed when binding to port 0)
     sockaddr_in addr{};
     socklen_t addr_len = sizeof(addr);
-    if (getsockname(listen_sock_.fd(), reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0) {
+    if (getsockname(listen_sock_.fd(), reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0)
         port_ = ntohs(addr.sin_port);
-    }
+    running_ = true;
+    try { thread_ = std::thread(&Acceptor::run, this); }
+    catch (...) { running_ = false; listen_sock_ = Socket{}; throw; }
+}
 
+void Acceptor::stop() {
+    running_ = false;
+    if (thread_.joinable()) thread_.join();
+    listen_sock_ = Socket{};
+}
+
+void Acceptor::run() {
     spdlog::info("Acceptor: listening on port {}", port_.load());
 
     // Use a simple epoll for the listen socket

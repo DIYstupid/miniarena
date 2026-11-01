@@ -28,6 +28,10 @@ struct SettlementEntry {
 class BattleManager {
 public:
     BattleManager(int logic_threads);
+    ~BattleManager();
+    // Controller lifecycle; business methods are lobby-thread only.
+    void start();
+    void stop();
 
     // Room → battle: create BattlePlayers from room, assign to LogicWorker.
     void startBattle(Room* room, SessionManager* sessions);

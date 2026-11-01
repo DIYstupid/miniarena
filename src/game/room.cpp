@@ -9,6 +9,8 @@ int Room::addPlayer(PlayerId player_id, const std::string& username) {
     if (state_ != RoomState::CREATED && state_ != RoomState::WAITING_PLAYERS) {
         return 40003;  // wrong state
     }
+    // Repeated EnterRoom must not reset readiness or consume another slot.
+    if (hasPlayer(player_id)) return 0;
     if (isFull()) {
         return 40002;  // room full
     }
@@ -29,6 +31,7 @@ void Room::removePlayer(PlayerId player_id) {
 }
 
 void Room::playerReady(PlayerId player_id) {
+    if (state_ != RoomState::WAITING_PLAYERS && state_ != RoomState::LOADING) return;
     auto it = players_.find(player_id);
     if (it == players_.end()) return;
     if (!it->second.ready) {
@@ -48,10 +51,13 @@ void Room::startLoading() {
     }
 }
 
-void Room::startBattle() {
-    if (state_ == RoomState::LOADING && allReady()) {
-        state_ = RoomState::RUNNING;
-    }
+bool Room::startBattle() {
+    if (!isFull() || !allReady()) return false;
+    // The ready handler is also used by clients without a loading handshake.
+    if (state_ == RoomState::WAITING_PLAYERS) startLoading();
+    if (state_ != RoomState::LOADING) return false;
+    state_ = RoomState::RUNNING;
+    return true;
 }
 
 void Room::endBattle() {
@@ -63,6 +69,7 @@ void Room::endBattle() {
 void Room::destroy() {
     state_ = RoomState::DESTROYED;
     players_.clear();
+    ready_count_ = 0;
 }
 
 bool Room::hasPlayer(PlayerId pid) const {

@@ -21,6 +21,8 @@ struct LoginResult {
 
 // Manages all player sessions.
 // Binds Connection ↔ Player, handles login/logout, duplicate kick, expiry.
+// Not internally synchronized: GameServer accesses this only on the lobby owner.
+// Returned Session pointers must not escape an owner-thread operation.
 class SessionManager {
 public:
     SessionManager(MysqlClient* mysql, RedisClient* redis);

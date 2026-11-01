@@ -31,7 +31,6 @@ struct PendingOp {
     PlayerId player_id = 0;
     // Owned pointer for addRoom data (to avoid copying std::unordered_map in variant)
     std::shared_ptr<void> data;  // actually std::unordered_map<PlayerId, BattlePlayer>
-    Room* room_ptr = nullptr;
 };
 
 // A single logic thread that owns a set of rooms.
@@ -45,7 +44,7 @@ public:
     LogicWorker(const LogicWorker&) = delete;
     LogicWorker& operator=(const LogicWorker&) = delete;
 
-    void run();
+    void start();
     void stop();
 
     // Room management (thread-safe: enqueues operation)
@@ -64,13 +63,10 @@ public:
     using SendCallback = std::function<void(PlayerId, uint32_t, const std::string&)>;
     void setSendCallback(SendCallback cb);
     [[nodiscard]] int id() const noexcept { return id_; }
-    [[nodiscard]] size_t roomCount() const noexcept { return rooms_.size(); }
-
-    // Drain pending room operations (public for BattleManager thread start)
-    void drainPendingOps();
-    void reportTickStats();
 
 private:
+    void run();
+    void drainPendingOps();
     void tick();
 
     int id_;
@@ -89,7 +85,6 @@ private:
     AoiGrid aoi_;
     Broadcaster bc_;
     struct RoomState {
-        Room* room = nullptr;
         std::unordered_map<PlayerId, BattlePlayer> players;
         std::unordered_map<PlayerId, std::chrono::steady_clock::time_point> disconnected;
     };

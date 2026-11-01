@@ -104,3 +104,59 @@ TEST(RoomManagerTest, DestroyRoom) {
     EXPECT_EQ(mgr.roomCount(), 0);
     EXPECT_EQ(mgr.getRoom(id), nullptr);
 }
+
+TEST(RoomTest, ReenterDoesNotResetReadyFlag) {
+    Room r(1, 2);
+    ASSERT_EQ(r.addPlayer(1, "a"), 0);
+    r.playerReady(1);
+    ASSERT_EQ(r.addPlayer(1, "a"), 0);
+    ASSERT_EQ(r.addPlayer(2, "b"), 0);
+    r.playerReady(1);
+    EXPECT_FALSE(r.allReady());
+    EXPECT_TRUE(r.players().at(1).ready);
+}
+
+TEST(RoomTest, ExistingMemberCanReenterFullWaitingRoom) {
+    Room r(1, 2);
+    ASSERT_EQ(r.addPlayer(1, "a"), 0);
+    ASSERT_EQ(r.addPlayer(2, "b"), 0);
+    EXPECT_EQ(r.addPlayer(1, "a"), 0);
+    EXPECT_EQ(r.playerCount(), 2);
+}
+
+TEST(RoomTest, PlayerLeavingDuringLoadingPreventsStart) {
+    Room r(1, 2);
+    r.addPlayer(1, "a");
+    r.addPlayer(2, "b");
+    r.startLoading();
+    r.removePlayer(2);
+    r.playerReady(1);
+    r.startBattle();
+    EXPECT_EQ(r.state(), RoomState::LOADING);
+}
+
+TEST(RoomTest, ReadyFlowStartsBattleExactlyOnce) {
+    Room r(1, 2);
+    r.addPlayer(1, "a");
+    r.addPlayer(2, "b");
+    int battle_starts = 0;
+    r.playerReady(1);
+    if (r.startBattle()) ++battle_starts;
+    EXPECT_EQ(r.state(), RoomState::WAITING_PLAYERS);
+    r.playerReady(2);
+    if (r.startBattle()) ++battle_starts;
+    EXPECT_EQ(r.state(), RoomState::RUNNING);
+    r.playerReady(2);
+    if (r.startBattle()) ++battle_starts;
+    EXPECT_EQ(battle_starts, 1);
+    r.endBattle();
+    EXPECT_FALSE(r.startBattle());
+}
+
+TEST(RoomTest, ReadyPlayerCannotStartUnderfilledRoom) {
+    Room r(1, 2);
+    r.addPlayer(1, "a");
+    r.playerReady(1);
+    EXPECT_FALSE(r.startBattle());
+    EXPECT_EQ(r.state(), RoomState::WAITING_PLAYERS);
+}

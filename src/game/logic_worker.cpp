@@ -14,8 +14,14 @@ LogicWorker::~LogicWorker() {
     stop();
 }
 
-void LogicWorker::run() {
+void LogicWorker::start() {
+    if (thread_.joinable()) throw std::logic_error("LogicWorker already started");
     running_ = true;
+    try { thread_ = std::thread(&LogicWorker::run, this); }
+    catch (...) { running_ = false; throw; }
+}
+
+void LogicWorker::run() {
     spdlog::info("LogicWorker {}: starting", id_);
 
     auto last_tick = std::chrono::steady_clock::now();
@@ -50,7 +56,7 @@ void LogicWorker::run() {
         if (remaining > 0) {
             std::unique_lock<std::mutex> lock(pending_mtx_);
             pending_cv_.wait_for(lock, std::chrono::milliseconds(remaining),
-                                 [this] { return !pending_ops_.empty(); });
+                                 [this] { return !running_ || !pending_ops_.empty(); });
         }
     }
 
@@ -69,7 +75,7 @@ void LogicWorker::addRoom(Room* room,
         std::move(init_players));
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_ops_.push({RoomOp::AddRoom, room->id(), 0, data, room});
+        pending_ops_.push({RoomOp::AddRoom, room->id(), 0, data});
     }
     pending_cv_.notify_one();
 }
@@ -77,7 +83,7 @@ void LogicWorker::addRoom(Room* room,
 void LogicWorker::removeRoom(RoomId room_id) {
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_ops_.push({RoomOp::RemoveRoom, room_id, 0, nullptr, nullptr});
+        pending_ops_.push({RoomOp::RemoveRoom, room_id, 0, nullptr});
     }
     pending_cv_.notify_one();
 }
@@ -85,7 +91,7 @@ void LogicWorker::removeRoom(RoomId room_id) {
 void LogicWorker::markDisconnected(PlayerId player_id, RoomId room_id) {
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_ops_.push({RoomOp::MarkDisconnected, room_id, player_id, nullptr, nullptr});
+        pending_ops_.push({RoomOp::MarkDisconnected, room_id, player_id, nullptr});
     }
     pending_cv_.notify_one();
 }
@@ -103,7 +109,6 @@ void LogicWorker::drainPendingOps() {
             auto players = std::static_pointer_cast<
                 std::unordered_map<PlayerId, BattlePlayer>>(op.data);
             RoomState rs;
-            rs.room = op.room_ptr;
             rs.players = std::move(*players);
             rooms_[op.room_id] = std::move(rs);
             spdlog::info("LogicWorker {}: room {} added ({} players)",

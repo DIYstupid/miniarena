@@ -12,10 +12,22 @@
 namespace miniarena {
 
 BattleManager::BattleManager(int logic_threads) {
+    if (logic_threads <= 0) throw std::invalid_argument("Logic threads must be positive");
     for (int i = 0; i < logic_threads; ++i) {
         auto w = std::make_unique<LogicWorker>(i);
         workers_.push_back(std::move(w));
     }
+}
+
+BattleManager::~BattleManager() { stop(); }
+
+void BattleManager::start() {
+    try { for (auto& worker : workers_) worker->start(); }
+    catch (...) { stop(); throw; }
+}
+
+void BattleManager::stop() {
+    for (auto& worker : workers_) worker->stop();
 }
 
 LogicWorker* BattleManager::assignWorker(RoomId room_id) {
@@ -32,6 +44,7 @@ void BattleManager::setSendCallback(SendCallback cb) {
 
 void BattleManager::startBattle(Room* room, SessionManager* sessions) {
     RoomId rid = room->id();
+    if (room_to_worker_.contains(rid)) return;
 
     // Build BattlePlayers from room's players
     std::unordered_map<PlayerId, BattlePlayer> bp_map;
@@ -50,16 +63,6 @@ void BattleManager::startBattle(Room* room, SessionManager* sessions) {
     worker->addRoom(room, std::move(bp_map));
     room_to_worker_[rid] = worker;
 
-    // Start worker thread if not running (re-check after drain)
-    for (auto& w : workers_) {
-        if (w->roomCount() == 0) w->drainPendingOps();  // apply pending adds
-        if (w->roomCount() >= 1) {
-            static std::once_flag flags[16];
-            std::call_once(flags[w->id()], [&w = w]() {
-                std::thread([&w = w]() { w->run(); }).detach();
-            });
-        }
-    }
     // Update session states
     for (auto& [pid, info] : room->players()) {
         auto* s = sessions->getByPlayer(pid);

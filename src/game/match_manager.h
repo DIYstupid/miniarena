@@ -13,6 +13,7 @@ class RedisClient;
 
 // Simple matchmaker: players join a queue, when enough gather,
 // a room is created and all matched players are notified.
+// Called only on the lobby thread, including periodic matching.
 class MatchManager {
 public:
     MatchManager(RoomManager* rooms, SessionManager* sessions,

@@ -7,6 +7,7 @@
 #include <memory>
 #include <unordered_map>
 #include <vector>
+#include <thread>
 
 #include "network_types.h"
 #include "connection.h"
@@ -47,6 +48,8 @@ public:
     void setDisconnectCallback(DisconnectCallback cb) { disconnect_cb_ = std::move(cb); }
     // --- Main loop ---
     void run();
+    // Owned thread lifecycle. Do not mix start() with externally-called run().
+    void start();
     void stop();
 
     // Wake the event loop from epoll_wait (thread-safe).
@@ -87,6 +90,9 @@ public:
     uint64_t timeout_ms_   = net::kConnectionTimeoutMs;
 
     std::atomic<bool> running_{false};
+private:
+    void runLoop();
+    std::thread thread_;
 };
 
 }  // namespace miniarena

@@ -147,6 +147,17 @@ void EventLoop::disableWrite(ConnectionId id) {
 
 void EventLoop::run() {
     running_ = true;
+    runLoop();
+}
+
+void EventLoop::start() {
+    if (thread_.joinable()) throw std::logic_error("EventLoop already started");
+    running_ = true;
+    try { thread_ = std::thread(&EventLoop::runLoop, this); }
+    catch (...) { running_ = false; throw; }
+}
+
+void EventLoop::runLoop() {
     spdlog::info("EventLoop: starting");
 
     epoll_event events[kMaxEvents];
@@ -263,6 +274,7 @@ void EventLoop::cleanupClosed() {
 void EventLoop::stop() {
     running_ = false;
     wake();
+    if (thread_.joinable()) thread_.join();
 }
 
 void EventLoop::wake() {

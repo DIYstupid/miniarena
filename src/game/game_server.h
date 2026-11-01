@@ -9,6 +9,7 @@
 #include "player.h"
 #include "session.h"
 #include "room.h"
+#include "lobby_executor.h"
 #include "network/network_types.h"
 
 namespace miniarena {
@@ -55,7 +56,6 @@ private:
     void initBusiness();
     void initNetwork();
     void registerHandlers();
-    void timerLoop();
     void sendResponse(ConnectionId conn_id, uint32_t msg_id,
                       const std::string& payload);
     void onConnectionAccepted(ConnectionId conn_id, EventLoop* loop);
@@ -81,9 +81,9 @@ private:
     std::mutex conn_mutex_;
     std::unordered_map<ConnectionId, EventLoop*> conn_to_loop_;
 
-    // Timer
-    std::thread timer_thread_;
-    std::atomic<bool> running_{false};
+    // Last member: destructor joins before business state is destroyed.
+    LobbyExecutor lobby_;
+    bool started_ = false; // lifecycle calls are controller-thread only
 };
 
 }  // namespace miniarena
