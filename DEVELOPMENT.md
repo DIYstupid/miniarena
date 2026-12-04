@@ -317,6 +317,87 @@ cmake --build build/tsan --target test_reconnect test_logic_worker test_thread_l
 TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(Reconnect|WorkerSimulation|ThreadLifecycle)$' --output-on-failure
 ```
 
+## Stage 6: real frozen results and transactional idempotent settlement
+
+Completed (2026-12-04, local milestone commit):
+
+- Each battle receives a fresh 128-bit getrandom match_id; room IDs are not database
+  idempotency keys because they restart with the process. The worker freezes an
+  immutable result on a room-operation boundary (manual end), or after the configured
+  simulation Tick limit (default 1200 Ticks / 60 simulated seconds). Duplicate finish
+  operations do not recapture data. Frozen rooms no longer simulate or reconnect.
+- Results contain actual kills/deaths, HP damage dealt/taken, ranking and elapsed
+  simulation Ticks. Overkill counts only HP actually removed. Disconnect grace
+  expiry counts one unattributed death. Ranking compares kills, damage, then fewer
+  deaths; equal scores share rank and player ID stabilizes ordering. Ranking is not
+  a PvP/PvE victory rule, so this stage does not increment wins.
+- Worker completion posts to the lobby. Rooms/sessions enter SETTLING/SETTLEMENT;
+  the manager retains the exact result and match ID through write failures. Retries
+  use exponential backoff starting at 200 ms and capped at 6.4 s, checked by the
+  lobby timer. Payload conflicts stop automatic retries and retain the pending
+  result with an error log. Success (including an identical replay) sends real
+  6001/6002 data, returns sessions to the lobby and removes the worker/room state.
+- Reconnect during pending settlement keeps the authoritative room and SETTLEMENT
+  state; a snapshot completion racing with battle end cannot restore IN_BATTLE.
+  Active settlement identities cannot be replaced by duplicate password login.
+- New InnoDB battle_matches (match_id primary key) and battle_results (match_id,
+  player_id composite primary key) tables store full results. On one borrowed
+  connection, one transaction inserts the match, inserts every player result and
+  increments total_games. Any failure rolls back all changes. An identical duplicate
+  returns AlreadyStored; same ID with different canonical data returns Conflict.
+  Canonical payload order is independent of player-vector order.
+- MySQL automatic reconnect is disabled inside the transaction, preventing silent
+  transaction loss during an intermediate statement. A failed/unknown COMMIT can
+  be retried with the same ID and payload. Schema initialization now reports errors
+  and verifies the transactional engine rather than silently ignoring DDL failures.
+- The old battle_records/saveBattleResult helper remains for legacy tests; production
+  settlement now uses the new atomic saveMatchResult API. Wins/rating remain unchanged.
+
+Validation:
+
+- Full Debug build succeeds; 17 local CTest entries pass.
+- Eight new local Settlement cases cover actual lethal damage and duration, one-shot
+  freezing, tied ranks, immutable retry after failure/ambiguous acknowledgement,
+  invalid input, conflicting storage results, reconnect during settlement and ending
+  while a reconnect is pending.
+- Four real MySQL 8.0.46 tests pass: replay after client-pool recreation and payload
+  conflict; second-player foreign-key failure rolls back the first player's record,
+  counter and match marker; eight concurrent writers produce exactly one stored
+  result and seven replays; distinct match IDs using the same room count separately.
+- Settlement, Reconnect and WorkerSimulation pass ASan and TSan; TSan uses the
+  existing process-local setarch workaround. SQL transaction tests ran in Debug.
+- Installed mysql-server-core-8.0 in WSL. tests/run_mysql_settlement.py initializes
+  its own temporary data directory, binds only 127.0.0.1:13306, creates/drops uniquely
+  named test databases and stops/removes the temporary instance afterward. No
+  persistent MySQL service or application-port database was provisioned. The script
+  uses an insecure root account only for that disposable loopback test instance.
+
+Reproduce:
+
+```bash
+cmake --build build/dev -j 4
+ctest --test-dir build/dev -L local --output-on-failure
+# Requires mysql-server-core-8.0; run as the regular WSL user, not root.
+python3 tests/run_mysql_settlement.py
+cmake --build build/asan --target test_settlement test_reconnect test_logic_worker -j 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir build/asan -R '^(Settlement|Reconnect|WorkerSimulation)$' --output-on-failure
+cmake --build build/tsan --target test_settlement test_reconnect test_logic_worker -j 4
+TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(Settlement|Reconnect|WorkerSimulation)$' --output-on-failure
+```
+
+Boundaries:
+
+- Pending results/retry schedules remain in RAM; a crash before commit can lose
+  them. This is transactional idempotency, not a durable outbox or exactly-once
+  delivery guarantee. Client notifications are not durably replayed after reconnect.
+- MySQL writes still run synchronously on the lobby and can stall other business
+  work; moving persistence to a bounded executor is subsequent work. Shutdown does
+  not guarantee pending matches settle or their final network responses are delivered.
+- Automatic completion currently uses a prototype time limit, not team PvP victory
+  or PvE boss/wave rules. Duration is simulated time, not wall-clock scheduling time.
+- The new SQL tests use a real isolated database, but full TCP login/matching/battle/
+  reconnect/settlement with Redis and the browser demo remains unverified.
+
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
@@ -327,8 +408,9 @@ TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^
    IDs with isolation/input-rate regression tests. Add bounded command admission
    and measure scheduling behavior under load later.
 4. Stage 5 implements connection generations and ordered reconnect snapshots.
-   Next capture real battle results and implement idempotent settlement. Provision
-   isolated storage and run full login/match/ready/battle/reconnect/settlement tests.
+   Stage 6 captures real results and persists them transactionally/idempotently,
+   tested against isolated MySQL. Provision Redis and run full TCP gameplay tests;
+   add bounded asynchronous persistence and a durable result outbox separately.
 5. Implement the shared entity/GameMode structure, complete 2v2 PvP, then add
    cooperative PvE waves/AI/boss and mode-specific end conditions.
 6. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway

@@ -61,7 +61,7 @@ void TickEngine::processAttack(BattlePlayer& attacker, BattlePlayer& target,
     }
 
     attacker.attack_cooldown_ms = kAttackCooldownMs;
-    int32_t dmg = calcDamage(attacker.atk, target.def);
+    int32_t dmg = std::min(target.hp, calcDamage(attacker.atk, target.def));
     target.hp -= dmg;
     target.damage_taken += dmg;
     attacker.damage_dealt += dmg;
@@ -109,7 +109,7 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
         // AOE: damage all nearby players (handled by caller with AOI)
         // For now, just damage the primary target
         if (target && target->alive) {
-            int32_t dmg = static_cast<int32_t>(calcDamage(caster.atk, target->def) * skill.damage_ratio);
+            int32_t dmg = std::min(target->hp, static_cast<int32_t>(calcDamage(caster.atk, target->def) * skill.damage_ratio));
             target->hp -= dmg;
             target->damage_taken += dmg;
             caster.damage_dealt += dmg;
@@ -135,7 +135,7 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
             float dist = std::sqrt(dx * dx + dy * dy);
 
             if (dist <= skill.range) {
-                int32_t dmg = static_cast<int32_t>(calcDamage(caster.atk, target->def) * skill.damage_ratio);
+                int32_t dmg = std::min(target->hp, static_cast<int32_t>(calcDamage(caster.atk, target->def) * skill.damage_ratio));
                 target->hp -= dmg;
                 target->damage_taken += dmg;
                 caster.damage_dealt += dmg;

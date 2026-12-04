@@ -19,6 +19,7 @@ struct GameConfig {
     int      io_threads     = 4;
     int      match_room_size = 10;
     int      match_interval_ms = 500;
+    uint64_t battle_max_ticks = 1200; // Prototype time limit; 20 Hz simulation.
 
     std::string mysql_host = "127.0.0.1";
     int         mysql_port = 3306;

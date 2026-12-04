@@ -193,3 +193,13 @@ add_executable(test_reconnect test_reconnect.cpp)
 target_link_libraries(test_reconnect PRIVATE miniarena_game gtest_main)
 add_test(NAME Reconnect COMMAND test_reconnect)
 set_tests_properties(Reconnect PROPERTIES LABELS "local;concurrency" TIMEOUT 20)
+
+add_executable(test_settlement test_settlement.cpp)
+target_link_libraries(test_settlement PRIVATE miniarena_game gtest_main)
+add_test(NAME Settlement COMMAND test_settlement)
+set_tests_properties(Settlement PROPERTIES LABELS "local;concurrency" TIMEOUT 20)
+
+add_executable(test_settlement_mysql test_settlement_mysql.cpp)
+target_link_libraries(test_settlement_mysql PRIVATE miniarena_storage gtest_main Threads::Threads)
+add_test(NAME SettlementMysql COMMAND test_settlement_mysql)
+set_tests_properties(SettlementMysql PROPERTIES LABELS "external_storage" RUN_SERIAL TRUE TIMEOUT 60)

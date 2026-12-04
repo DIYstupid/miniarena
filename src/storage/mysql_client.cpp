@@ -72,7 +72,8 @@ bool MysqlClient::execute(const std::string& sql) {
         spdlog::error("MySQL query failed: {} — SQL: {}", mysql_error(conn), sql);
         return false;
     }
-    return true;
+    if (auto* result = mysql_store_result(conn)) mysql_free_result(result);
+    return mysql_field_count(conn) == 0 || mysql_errno(conn) == 0;
 }
 
 std::string MysqlClient::escape(const std::string& str) {
@@ -152,7 +153,55 @@ void MysqlClient::saveBattleResult(uint64_t player_id, uint64_t room_id,
     mysql_query(conn, oss.str().c_str());  // best-effort
 }
 
-void MysqlClient::ensureSchema() {
+SaveResult MysqlClient::saveMatchResult(const BattleResult& result) {
+    if (!validResult(result)) return SaveResult::Conflict;
+    if (!pool_ || !connected_) return SaveResult::RetryableFailure;
+    auto guard = pool_->borrow();
+    MYSQL* conn = *guard;
+    // Reconnect is allowed only before the transaction, never midway through it.
+    if (mysql_ping(conn) != 0) return SaveResult::RetryableFailure;
+    bool reconnect = false;
+    mysql_options(conn, MYSQL_OPT_RECONNECT, &reconnect);
+    struct Transaction {
+        MYSQL* conn;
+        ~Transaction() {
+            mysql_rollback(conn);
+            bool reconnect = true;
+            mysql_options(conn, MYSQL_OPT_RECONNECT, &reconnect);
+        }
+    } transaction{conn};
+    auto query = [&](const std::string& sql) { return mysql_query(conn, sql.c_str()) == 0; };
+    if (!query("START TRANSACTION")) return SaveResult::RetryableFailure;
+    const auto payload = canonicalResult(result); // Validated numeric-only representation.
+    std::string insert = "INSERT INTO battle_matches(match_id,room_id,ticks,result_payload) VALUES ('" +
+        result.match_id + "'," + std::to_string(result.room_id) + "," + std::to_string(result.ticks) + ",'" + payload + "')";
+    if (!query(insert)) {
+        if (mysql_errno(conn) != 1062) return SaveResult::RetryableFailure;
+        if (!query("SELECT result_payload FROM battle_matches WHERE match_id='" + result.match_id + "'"))
+            return SaveResult::RetryableFailure;
+        auto* rows = mysql_store_result(conn);
+        if (!rows) return SaveResult::RetryableFailure;
+        auto row = mysql_fetch_row(rows);
+        bool equal = row && row[0] && payload == row[0];
+        mysql_free_result(rows);
+        return equal ? SaveResult::AlreadyStored : SaveResult::Conflict;
+    }
+    for (const auto& p : result.players) {
+        std::ostringstream sql;
+        sql << "INSERT INTO battle_results(match_id,player_id,kills,deaths,damage_dealt,damage_taken,`rank`) VALUES ('"
+            << result.match_id << "'," << p.player_id << ',' << p.kills << ',' << p.deaths << ','
+            << p.damage_dealt << ',' << p.damage_taken << ',' << p.rank << ')';
+        if (!query(sql.str())) return SaveResult::RetryableFailure;
+        if (!query("UPDATE players SET total_games=total_games+1 WHERE id=" + std::to_string(p.player_id)) ||
+            mysql_affected_rows(conn) != 1) return SaveResult::RetryableFailure;
+    }
+    // Commit outcome may be unknown on network loss; replaying the SAME ID/result
+    // resolves that ambiguity through the unique match row and payload comparison.
+    if (mysql_commit(conn) != 0) return SaveResult::RetryableFailure;
+    return SaveResult::Stored;
+}
+
+bool MysqlClient::ensureSchema() {
     auto guard = pool_->borrow();
     MYSQL* conn = *guard;
     const char* schemas[] = {
@@ -164,13 +213,13 @@ void MysqlClient::ensureSchema() {
             total_games INT DEFAULT 0,
             wins INT DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        ))",
+        ) ENGINE=InnoDB)",
         R"(CREATE TABLE IF NOT EXISTS login_records (
             id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
             player_id BIGINT UNSIGNED NOT NULL,
             login_time DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (player_id) REFERENCES players(id)
-        ))",
+        ) ENGINE=InnoDB)",
         R"(CREATE TABLE IF NOT EXISTS battle_records (
             id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
             player_id BIGINT UNSIGNED NOT NULL,
@@ -182,11 +231,39 @@ void MysqlClient::ensureSchema() {
             `rank` INT DEFAULT 0,
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (player_id) REFERENCES players(id)
-        ))",
+        ) ENGINE=InnoDB)",
+        R"(CREATE TABLE IF NOT EXISTS battle_matches (
+            match_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            room_id BIGINT UNSIGNED NOT NULL,
+            ticks BIGINT UNSIGNED NOT NULL,
+            result_payload LONGTEXT NOT NULL,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB)",
+        R"(CREATE TABLE IF NOT EXISTS battle_results (
+            match_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            player_id BIGINT UNSIGNED NOT NULL,
+            kills INT NOT NULL, deaths INT NOT NULL,
+            damage_dealt INT NOT NULL, damage_taken INT NOT NULL, `rank` INT NOT NULL,
+            PRIMARY KEY (match_id, player_id),
+            FOREIGN KEY (match_id) REFERENCES battle_matches(match_id),
+            FOREIGN KEY (player_id) REFERENCES players(id)
+        ) ENGINE=InnoDB)",
     };
     for (auto* s : schemas) {
-        mysql_query(conn, s);
+        if (mysql_query(conn, s) != 0) {
+            spdlog::error("Schema initialization failed: {}", mysql_error(conn));
+            return false;
+        }
     }
+    if (mysql_query(conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() "
+                         "AND table_name IN ('players','battle_matches','battle_results') AND engine='InnoDB'") != 0)
+        return false;
+    auto* result = mysql_store_result(conn);
+    if (!result) return false;
+    auto row = mysql_fetch_row(result);
+    bool transactional = row && row[0] && std::string(row[0]) == "3";
+    mysql_free_result(result);
+    return transactional;
 }
 
 }  // namespace miniarena

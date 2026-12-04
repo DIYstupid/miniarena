@@ -94,8 +94,9 @@ LoginResult SessionManager::login(ConnectionId conn_id,
     }
 
     if (auto* old = getByPlayer(player->id); old &&
-        (old->state == SessionState::IN_BATTLE || old->state == SessionState::RECONNECTING ||
-         (old->state == SessionState::DISCONNECTED && old->resume_state == SessionState::IN_BATTLE &&
+        (old->state == SessionState::IN_BATTLE || old->state == SessionState::SETTLEMENT ||
+         old->state == SessionState::RECONNECTING ||
+         (old->state == SessionState::DISCONNECTED && (old->resume_state == SessionState::IN_BATTLE || old->resume_state == SessionState::SETTLEMENT) &&
           now_() - old->disconnected_at < std::chrono::seconds(30))))
         return {20003, 0, 0, "Battle session exists; use reconnect"};
     // 3. Kick duplicate
@@ -256,6 +257,7 @@ bool SessionManager::finishReconnect(uint64_t sid, uint64_t epoch, bool restored
     auto* s = getBySession(sid);
     if (!s || s->state != SessionState::RECONNECTING || s->connection_epoch != epoch) return false;
     if (s->resume_state == SessionState::IN_BATTLE && restored) s->state = SessionState::IN_BATTLE;
+    else if (s->resume_state == SessionState::SETTLEMENT && restored) s->state = SessionState::SETTLEMENT;
     else if (s->resume_state == SessionState::IN_ROOM && restored) s->state = SessionState::IN_ROOM;
     else {
         s->state = SessionState::IN_LOBBY;

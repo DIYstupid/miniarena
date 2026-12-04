@@ -24,7 +24,7 @@ GameServer::~GameServer() {
 
 void GameServer::start() {
     if (started_) throw std::logic_error("GameServer already started");
-    if (config_.io_threads <= 0 || config_.match_interval_ms <= 0)
+    if (config_.io_threads <= 0 || config_.match_interval_ms <= 0 || config_.battle_max_ticks == 0)
         throw std::invalid_argument("Invalid server thread/timer configuration");
     started_ = true;
     try {
@@ -35,6 +35,7 @@ void GameServer::start() {
         lobby_.start(std::chrono::milliseconds(config_.match_interval_ms), [this] {
             matcher_->tryMatch(0);
             sessions_->cleanupExpired();
+            battle_mgr_->retrySettlements();
         });
         for (auto& loop : io_loops_) loop->start();
         acceptor_->start();
@@ -66,7 +67,7 @@ void GameServer::initStorage() {
                          config_.mysql_db)) {
         throw std::runtime_error("Failed to connect to MySQL");
     }
-    mysql_->ensureSchema();
+    if (!mysql_->ensureSchema()) throw std::runtime_error("Failed to initialize MySQL schema");
 
     redis_ = std::make_unique<RedisClient>();
     if (!redis_->connect(config_.redis_host, config_.redis_port)) {
@@ -81,7 +82,7 @@ void GameServer::initBusiness() {
     matcher_  = std::make_unique<MatchManager>(
         rooms_.get(), sessions_.get(), redis_.get(), config_.match_room_size);
 
-    battle_mgr_ = std::make_unique<BattleManager>(2);  // 2 logic threads
+    battle_mgr_ = std::make_unique<BattleManager>(2, config_.battle_max_ticks);  // 2 logic threads
 
     // Wire send callback: session → network
     sessions_->setSendCallback([this](ConnectionId conn_id, uint32_t msg_id,
@@ -105,6 +106,36 @@ void GameServer::initBusiness() {
             sendResponse(s->conn_id, msg_id, payload);
         });
     });
+    battle_mgr_->setSettlementCallbacks(
+        [this](std::function<void()> task) { return lobby_.post(std::move(task)); },
+        [this](const BattleResult& result) { return mysql_->saveMatchResult(result); },
+        [this](const BattleResult& result) {
+            if (auto* room = rooms_->getRoom(result.room_id)) room->endBattle();
+            for (const auto& p : result.players)
+                if (auto* s = sessions_->getByPlayer(p.player_id); s && s->current_room == result.room_id)
+                    sessions_->setState(s->session_id, SessionState::SETTLEMENT);
+        },
+        [this](const BattleResult& result) {
+            BattleEndNotify end;
+            end.set_room_id(result.room_id);
+            end.set_duration_sec(static_cast<int32_t>((result.ticks * TickEngine::kTickIntervalMs) / 1000));
+            for (const auto& p : result.players) {
+                auto* s = sessions_->getByPlayer(p.player_id);
+                if (!s || s->current_room != result.room_id) continue;
+                BattleSettlementNotify settled;
+                settled.set_player_id(p.player_id);
+                settled.set_kills(p.kills); settled.set_deaths(p.deaths);
+                settled.set_damage_dealt(p.damage_dealt); settled.set_damage_taken(p.damage_taken);
+                settled.set_rank(p.rank);
+                if (s->isOnline()) {
+                    sendResponse(s->conn_id, 6001, end.SerializeAsString());
+                    sendResponse(s->conn_id, 6002, settled.SerializeAsString());
+                }
+                sessions_->setState(s->session_id, SessionState::IN_LOBBY);
+                sessions_->setCurrentRoom(s->session_id, 0);
+            }
+            rooms_->destroyRoom(result.room_id);
+        });
     battle_mgr_->start();
 }
 
@@ -377,7 +408,8 @@ void GameServer::registerHandlers() {
         const auto sid = s->session_id, epoch = s->connection_epoch;
         if (s->resume_state != SessionState::IN_BATTLE) {
             auto* room = rooms_->getRoom(s->current_room);
-            bool room_exists = s->resume_state == SessionState::IN_ROOM && room && room->players().contains(s->player_id);
+            bool room_exists = (s->resume_state == SessionState::IN_ROOM || s->resume_state == SessionState::SETTLEMENT) &&
+                               room && room->players().contains(s->player_id);
             sessions_->finishReconnect(sid, epoch, room_exists);
             miniarena::ReconnectResponse response;
             sendResponse(conn_id, 5002, response.SerializeAsString());
@@ -388,9 +420,11 @@ void GameServer::registerHandlers() {
                 lobby_.post([this, sid, epoch, conn_id, restored, snapshot = std::move(snapshot)] {
                     auto* current = sessions_->getBySession(sid);
                     const bool battle_restored = restored && current && current->resume_state == SessionState::IN_BATTLE;
-                    if (!sessions_->finishReconnect(sid, epoch, battle_restored)) return;
+                    const bool settling = current && current->resume_state == SessionState::SETTLEMENT &&
+                                          rooms_->getRoom(current->current_room);
+                    if (!sessions_->finishReconnect(sid, epoch, battle_restored || settling)) return;
                     miniarena::ReconnectResponse response;
-                    if (!battle_restored) {
+                    if (!battle_restored && !settling) {
                         response.set_error_code(40001);
                         response.set_error_msg("Battle unavailable; session restored to lobby");
                     }

@@ -8,13 +8,18 @@
 #include <spdlog/spdlog.h>
 #include <algorithm>
 #include <thread>
+#include <sys/random.h>
+#include <cerrno>
 
 namespace miniarena {
 
-BattleManager::BattleManager(int logic_threads) {
+BattleManager::BattleManager(int logic_threads, uint64_t max_ticks) : max_ticks_(max_ticks) {
     if (logic_threads <= 0) throw std::invalid_argument("Logic threads must be positive");
     for (int i = 0; i < logic_threads; ++i) {
         auto w = std::make_unique<LogicWorker>(i);
+        w->setFinishCallback([this](BattleResult result) {
+            if (post_) post_([this, result = std::move(result)]() mutable { acceptResult(std::move(result)); });
+        });
         workers_.push_back(std::move(w));
     }
 }
@@ -61,7 +66,10 @@ void BattleManager::startBattle(Room* room, SessionManager* sessions) {
 
     // Assign to LogicWorker
     auto* worker = assignWorker(rid);
-    worker->addRoom(room, std::move(bp_map));
+    auto match_id = newMatchId();
+    const auto player_count = bp_map.size();
+    worker->addRoom(room, std::move(bp_map), match_id, max_ticks_);
+    match_ids_[rid] = std::move(match_id);
     room_to_worker_[rid] = worker;
 
     // Update session states
@@ -73,65 +81,67 @@ void BattleManager::startBattle(Room* room, SessionManager* sessions) {
     }
 
     spdlog::info("Battle started: room {} on LogicWorker {}, {} players",
-                 rid, worker->id(), bp_map.size());
+                 rid, worker->id(), player_count);
 }
 
-void BattleManager::endBattle(RoomId room_id, RoomManager* rooms,
-                               SessionManager* sessions, MysqlClient* mysql) {
-    auto it = room_to_worker_.find(room_id);
-    if (it == room_to_worker_.end()) return;
+std::string BattleManager::newMatchId() {
+    unsigned char bytes[16];
+    size_t filled = 0;
+    while (filled < sizeof(bytes)) {
+        auto n = getrandom(bytes + filled, sizeof(bytes) - filled, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) throw std::runtime_error("Cannot generate match identity");
+        filled += static_cast<size_t>(n);
+    }
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string id;
+    for (auto byte : bytes) { id += hex[byte >> 4]; id += hex[byte & 15]; }
+    return id;
+}
 
-    auto* room = rooms->getRoom(room_id);
-    if (!room) return;
+void BattleManager::endBattle(RoomId room_id) {
+    if (auto it = room_to_worker_.find(room_id); it != room_to_worker_.end())
+        it->second->finishRoom(room_id);
+}
 
-    room->endBattle();
+void BattleManager::setSettlementCallbacks(Post post, Persist persist,
+                                           ResultCallback settling, ResultCallback committed) {
+    post_ = std::move(post); persist_ = std::move(persist);
+    settling_ = std::move(settling); committed_ = std::move(committed);
+}
 
-    auto* worker = it->second;
-    // The battle state is inside the worker; we need access to it.
-    // For now, mark battle as over and notify players.
-    // Full settlement with stats requires exposing battle state from LogicWorker.
+void BattleManager::acceptResult(BattleResult result) {
+    auto id = match_ids_.find(result.room_id);
+    if (id == match_ids_.end() || id->second != result.match_id || pending_.contains(result.room_id)) return;
+    const auto room_id = result.room_id;
+    pending_.emplace(room_id, PendingSettlement{std::move(result)});
+    if (settling_) settling_(pending_.at(room_id).result);
+    retrySettlements();
+}
 
-    // Send BattleEndNotify
-    miniarena::BattleEndNotify end_notify;
-    end_notify.set_room_id(room_id);
-    end_notify.set_duration_sec(60);  // placeholder
-    std::string end_data;
-    end_notify.SerializeToString(&end_data);
-
-    for (auto& [pid, info] : room->players()) {
-        if (auto* s = sessions->getByPlayer(pid); s && s->isOnline())
-            sessions->sendTo(s->conn_id, 6001, end_data);
-
-        // Settlement notify (simplified)
-        miniarena::BattleSettlementNotify settle;
-        settle.set_player_id(pid);
-        settle.set_kills(0);
-        settle.set_deaths(0);
-        settle.set_damage_dealt(0);
-        settle.set_damage_taken(0);
-        settle.set_rank(1);
-        std::string settle_data;
-        settle.SerializeToString(&settle_data);
-
-        if (auto* s = sessions->getByPlayer(pid); s && s->isOnline())
-            sessions->sendTo(s->conn_id, 6002, settle_data);
-
-        // Update session
-        auto* s = sessions->getByPlayer(pid);
-        if (s) {
-            sessions->setState(s->session_id, SessionState::IN_LOBBY);
-            sessions->setCurrentRoom(s->session_id, 0);
-        }
-
-        // Async write to MySQL
-        if (mysql) {
-            mysql->saveBattleResult(pid, room_id, 0, 0, 0, 0, 1);
+void BattleManager::retrySettlements() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = pending_.begin(); it != pending_.end();) {
+        auto& pending = it->second;
+        if (pending.conflict || now < pending.next_attempt) { ++it; continue; }
+        SaveResult saved = SaveResult::RetryableFailure;
+        try { if (persist_) saved = persist_(pending.result); }
+        catch (const std::exception& e) { spdlog::error("Settlement store exception: {}", e.what()); }
+        if (saved == SaveResult::Stored || saved == SaveResult::AlreadyStored) {
+            if (committed_) committed_(pending.result);
+            room_to_worker_.at(it->first)->removeRoom(it->first);
+            room_to_worker_.erase(it->first);
+            match_ids_.erase(it->first);
+            it = pending_.erase(it);
+        } else {
+            pending.conflict = saved == SaveResult::Conflict;
+            pending.attempts = std::min(pending.attempts + 1, 6u);
+            pending.next_attempt = now + std::chrono::milliseconds(100 * (1u << pending.attempts));
+            spdlog::warn("Settlement {} retained: {}", pending.result.match_id,
+                         pending.conflict ? "conflicting result; manual intervention required" : "storage failure; retry scheduled");
+            ++it;
         }
     }
-
-    worker->removeRoom(room_id);
-    room_to_worker_.erase(it);
-    spdlog::info("Battle ended: room {}", room_id);
 }
 
 void BattleManager::dispatchCommand(RoomId room_id, Command cmd) {
@@ -153,22 +163,6 @@ void BattleManager::reconnect(PlayerId player, RoomId room, uint64_t epoch,
     auto it = room_to_worker_.find(room);
     if (it == room_to_worker_.end()) { completion(false, {}); return; }
     it->second->reconnect(player, room, epoch, std::move(completion));
-}
-
-std::vector<SettlementEntry> BattleManager::computeSettlement(
-    const std::unordered_map<PlayerId, BattlePlayer>& players) {
-    std::vector<SettlementEntry> entries;
-    for (auto& [pid, bp] : players) {
-        entries.push_back({pid, bp.kills, bp.deaths,
-                          bp.damage_dealt, bp.damage_taken, 0});
-    }
-    // Rank by kills descending
-    std::sort(entries.begin(), entries.end(),
-              [](const auto& a, const auto& b) { return a.kills > b.kills; });
-    for (size_t i = 0; i < entries.size(); ++i) {
-        entries[i].rank = static_cast<int32_t>(i + 1);
-    }
-    return entries;
 }
 
 }  // namespace miniarena

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "player.h"
+#include "common/battle_result.h"
 #include "room.h"
 #include "battle_player.h"
 #include "command.h"
@@ -23,7 +24,7 @@ namespace miniarena {
 class Room;
 
 // Operation types for thread-safe async dispatch to LogicWorker.
-enum class RoomOp : uint8_t { AddRoom, RemoveRoom, MarkDisconnected, Reconnect };
+enum class RoomOp : uint8_t { AddRoom, RemoveRoom, MarkDisconnected, Reconnect, FinishRoom };
 
 struct PendingOp {
     RoomOp type;
@@ -33,6 +34,8 @@ struct PendingOp {
     std::shared_ptr<void> data;  // actually std::unordered_map<PlayerId, BattlePlayer>
     uint64_t epoch = 1;
     std::function<void(bool, std::string)> completion;
+    std::string match_id;
+    uint64_t max_ticks = 1200;
 };
 
 // A single logic thread that owns a set of rooms.
@@ -51,8 +54,11 @@ public:
 
     // Room management (thread-safe: enqueues operation)
     void addRoom(Room* room,
-                 std::unordered_map<PlayerId, BattlePlayer> init_players);
+                 std::unordered_map<PlayerId, BattlePlayer> init_players,
+                 std::string match_id = {}, uint64_t max_ticks = 1200);
     void removeRoom(RoomId room_id);
+    void finishRoom(RoomId room_id);
+    void setFinishCallback(std::function<void(BattleResult)> cb) { finish_cb_ = std::move(cb); }
 
     // IO thread pushes commands here (already thread-safe via CommandQueue)
     void pushCommand(Command cmd);
@@ -86,13 +92,18 @@ private:
 
     CommandQueue cmd_queue_;
     SendCallback send_cb_;
+    std::function<void(BattleResult)> finish_cb_;
     struct RoomState {
         TickEngine engine;
         AoiGrid aoi;
         uint64_t tick = 0;
+        std::string match_id;
+        uint64_t max_ticks = 1200;
+        bool finished = false;
         std::unordered_map<PlayerId, BattlePlayer> players;
         std::unordered_map<PlayerId, std::chrono::steady_clock::time_point> disconnected;
     };
+    static BattleResult freeze(RoomId id, RoomState& state);
     std::unordered_map<RoomId, RoomState> rooms_;
 };
 

@@ -70,14 +70,46 @@ void LogicWorker::stop() {
 }
 
 void LogicWorker::addRoom(Room* room,
-                           std::unordered_map<PlayerId, BattlePlayer> init_players) {
+                           std::unordered_map<PlayerId, BattlePlayer> init_players,
+                           std::string match_id, uint64_t max_ticks) {
     auto data = std::make_shared<std::unordered_map<PlayerId, BattlePlayer>>(
         std::move(init_players));
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_ops_.push({RoomOp::AddRoom, room->id(), 0, data});
+        pending_ops_.push({RoomOp::AddRoom, room->id(), 0, data, 1, {}, std::move(match_id), max_ticks});
     }
     pending_cv_.notify_one();
+}
+
+void LogicWorker::finishRoom(RoomId room_id) {
+    {
+        std::lock_guard lock(pending_mtx_);
+        pending_ops_.push({RoomOp::FinishRoom, room_id});
+    }
+    pending_cv_.notify_one();
+}
+
+BattleResult LogicWorker::freeze(RoomId id, RoomState& rs) {
+    rs.finished = true;
+    BattleResult result{rs.match_id, id, rs.tick, {}};
+    for (const auto& [pid, p] : rs.players)
+        result.players.push_back({pid, p.kills, p.deaths, p.damage_dealt, p.damage_taken, 0});
+    std::sort(result.players.begin(), result.players.end(), [](const auto& a, const auto& b) {
+        if (a.kills != b.kills) return a.kills > b.kills;
+        if (a.damage_dealt != b.damage_dealt) return a.damage_dealt > b.damage_dealt;
+        if (a.deaths != b.deaths) return a.deaths < b.deaths;
+        return a.player_id < b.player_id;
+    });
+    // Equal combat scores share rank. ID only makes serialization/order stable.
+    int rank = 0;
+    for (size_t i = 0; i < result.players.size(); ++i) {
+        auto& p = result.players[i];
+        if (!i || p.kills != result.players[i-1].kills ||
+            p.damage_dealt != result.players[i-1].damage_dealt || p.deaths != result.players[i-1].deaths)
+            rank = static_cast<int>(i + 1);
+        p.rank = rank;
+    }
+    return result;
 }
 
 void LogicWorker::removeRoom(RoomId room_id) {
@@ -119,9 +151,20 @@ void LogicWorker::drainPendingOps() {
                 std::unordered_map<PlayerId, BattlePlayer>>(op.data);
             RoomState rs;
             rs.players = std::move(*players);
+            rs.match_id = std::move(op.match_id);
+            rs.max_ticks = op.max_ticks;
             rooms_[op.room_id] = std::move(rs);
             spdlog::info("LogicWorker {}: room {} added ({} players)",
                          id_, op.room_id, rooms_[op.room_id].players.size());
+            break;
+        }
+        case RoomOp::FinishRoom: {
+            auto it = rooms_.find(op.room_id);
+            if (it != rooms_.end() && !it->second.finished) {
+                auto result = freeze(op.room_id, it->second);
+                wlock.unlock();
+                if (finish_cb_) finish_cb_(std::move(result));
+            }
             break;
         }
         case RoomOp::RemoveRoom:
@@ -147,7 +190,7 @@ void LogicWorker::drainPendingOps() {
                 auto& rs = room->second;
                 auto p = rs.players.find(op.player_id);
                 auto disconnected = rs.disconnected.find(op.player_id);
-                if (p != rs.players.end() && op.epoch > p->second.connection_epoch &&
+                if (!rs.finished && p != rs.players.end() && op.epoch > p->second.connection_epoch &&
                     disconnected != rs.disconnected.end() &&
                     std::chrono::steady_clock::now() - disconnected->second < std::chrono::seconds(30)) {
                     p->second.connection_epoch = op.epoch;
@@ -184,13 +227,17 @@ void LogicWorker::tick() {
     for (auto& cmd : cmd_queue_.drain()) by_room[cmd.room_id].push_back(std::move(cmd));
     struct Outbound { PlayerId recipient; RoomId room; uint64_t epoch; uint32_t message; std::string payload; };
     std::vector<Outbound> outbound;
+    std::vector<BattleResult> finished;
     {
         std::unique_lock<std::shared_mutex> lock(rooms_mtx_);
         for (auto& [room_id, rs] : rooms_) {
+            if (rs.finished) continue;
             auto now = std::chrono::steady_clock::now();
             for (auto it = rs.disconnected.begin(); it != rs.disconnected.end(); ++it) {
                 if (now - it->second > std::chrono::seconds(30)) {
-                    if (auto p = rs.players.find(it->first); p != rs.players.end()) {
+                    if (auto p = rs.players.find(it->first); p != rs.players.end() && p->second.alive) {
+                        ++p->second.deaths;
+                        p->second.moving = false;
                         p->second.alive = false;
                         p->second.hp = 0;
                     }
@@ -234,11 +281,14 @@ void LogicWorker::tick() {
                 }
                 outbound.push_back({recipient, room_id, player.connection_epoch, 4004, state.SerializeAsString()});
             }
+            if (rs.max_ticks > 0 && rs.tick >= rs.max_ticks)
+                finished.push_back(freeze(room_id, rs));
         }
     }
     // Snapshot readers and callbacks may now safely acquire rooms_mtx_.
     if (send_cb_) for (const auto& msg : outbound)
         send_cb_(msg.recipient, msg.room, msg.epoch, msg.message, msg.payload);
+    if (finish_cb_) for (auto& result : finished) finish_cb_(std::move(result));
 }
 
 std::string LogicWorker::getSnapshot(RoomId room_id) const {

@@ -8,6 +8,7 @@
 
 #include "connection_pool.h"
 #include "game/player.h"
+#include "common/battle_result.h"
 
 namespace miniarena {
 
@@ -36,7 +37,8 @@ public:
     void saveBattleResult(uint64_t player_id, uint64_t room_id,
                           int kills, int deaths, int damage_dealt,
                           int damage_taken, int rank);
-    void ensureSchema();
+    bool ensureSchema();
+    SaveResult saveMatchResult(const BattleResult& result);
 
 private:
     static MYSQL* createConnection(const std::string& host, int port,
