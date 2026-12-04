@@ -3,6 +3,8 @@
 #include <sys/socket.h>
 #include <thread>
 #include <chrono>
+#include <future>
+#include <poll.h>
 #include "network/event_loop.h"
 #include "network/socket.h"
 
@@ -109,4 +111,159 @@ TEST_F(EventLoopTest, ConnectionCountAfterRun) {
     t.join();
 
     EXPECT_EQ(loop_->connectionCount(), 1);
+}
+
+TEST_F(EventLoopTest, EtReadContinuationNeedsNoFurtherNetworkEdge) {
+    auto [server, client] = makePair();
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(server)));
+    loop_->drainPending();
+    std::promise<std::string> received;
+    auto result = received.get_future();
+    loop_->setFrameCallback([&](ConnectionId, std::vector<Frame> frames) {
+        if (!frames.empty()) received.set_value(frames.front().payload);
+    });
+    std::string payload(FrameCodec::kMaxPayload, 'L');
+    auto encoded = FrameCodec::encode(1, 0, 0, payload);
+    ASSERT_EQ(write(client.fd(), encoded.data(), encoded.size()), static_cast<ssize_t>(encoded.size()));
+    loop_->start();
+    auto status = result.wait_for(std::chrono::seconds(2));
+    loop_->stop();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(result.get(), payload);
+}
+
+TEST_F(EventLoopTest, CompleteFramesBeforeFinPrecedeDisconnect) {
+    auto [server, client] = makePair();
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(server)));
+    loop_->drainPending();
+    std::vector<std::string> events;
+    std::promise<void> disconnected;
+    auto result = disconnected.get_future();
+    loop_->setFrameCallback([&](ConnectionId, std::vector<Frame> frames) {
+        for (const auto& frame : frames) events.push_back(frame.payload);
+    });
+    loop_->setDisconnectCallback([&](ConnectionId) {
+        events.push_back("disconnect");
+        disconnected.set_value();
+    });
+    auto encoded = FrameCodec::encode(1, 0, 0, "last");
+    ASSERT_EQ(write(client.fd(), encoded.data(), encoded.size()), static_cast<ssize_t>(encoded.size()));
+    ASSERT_EQ(shutdown(client.fd(), SHUT_WR), 0);
+    loop_->start();
+    auto status = result.wait_for(std::chrono::seconds(2));
+    loop_->stop();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(events, (std::vector<std::string>{"last", "disconnect"}));
+}
+
+TEST_F(EventLoopTest, PendingOverflowClosesOnlyOffendingConnection) {
+    auto [server1, client1] = makePair();
+    auto [server2, client2] = makePair();
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(server1)));
+    loop_->addConnection(std::make_unique<Connection>(2, std::move(server2)));
+    loop_->drainPending();
+    EXPECT_FALSE(loop_->sendToConnection(9999, "unknown"));
+    EXPECT_TRUE(loop_->sendToConnection(1, std::string(Connection::kSendQueueMax, 'x')));
+    EXPECT_FALSE(loop_->sendToConnection(1, "overflow"));
+    EXPECT_FALSE(loop_->sendToConnection(1, "later"));
+    EXPECT_TRUE(loop_->sendToConnection(2, "healthy"));
+    std::vector<ConnectionId> removed;
+    loop_->setDisconnectCallback([&](ConnectionId id) { removed.push_back(id); });
+    loop_->drainPendingWrites();
+    loop_->cleanupClosed();
+    EXPECT_EQ(removed, (std::vector<ConnectionId>{1}));
+    EXPECT_EQ(loop_->connectionCount(), 1);
+    char buf[32];
+    auto n = read(client2.fd(), buf, sizeof(buf));
+    ASSERT_EQ(n, 7);
+    EXPECT_EQ(std::string(buf, n), "healthy");
+    EXPECT_FALSE(loop_->sendToConnection(1, "stale"));
+}
+
+TEST_F(EventLoopTest, PendingQueueBoundsTinyMessageCount) {
+    auto [server, client] = makePair();
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(server)));
+    loop_->drainPending();
+    for (size_t i = 0; i < EventLoop::kPendingItemsMax; ++i)
+        ASSERT_TRUE(loop_->sendToConnection(1, "x"));
+    EXPECT_FALSE(loop_->sendToConnection(1, "x"));
+    loop_->drainPendingWrites();
+    loop_->cleanupClosed();
+    EXPECT_EQ(loop_->connectionCount(), 0);
+}
+
+TEST_F(EventLoopTest, PendingQueueBoundsTotalBytesAcrossConnections) {
+    std::vector<Socket> clients;
+    const size_t count = EventLoop::kPendingBytesMax / Connection::kSendQueueMax;
+    for (size_t id = 1; id <= count + 1; ++id) {
+        auto [server, client] = makePair();
+        clients.push_back(std::move(client));
+        loop_->addConnection(std::make_unique<Connection>(id, std::move(server)));
+    }
+    loop_->drainPending();
+    const std::string data(Connection::kSendQueueMax, 'x');
+    for (size_t id = 1; id <= count; ++id) ASSERT_TRUE(loop_->sendToConnection(id, data));
+    EXPECT_FALSE(loop_->sendToConnection(count + 1, "x"));
+    loop_->drainPendingWrites();
+    loop_->cleanupClosed();
+    EXPECT_EQ(loop_->connectionCount(), count);
+    EXPECT_TRUE(loop_->sendToConnection(1, "new batch"));
+}
+
+TEST_F(EventLoopTest, EtWriteResumesWhenSlowReaderStartsReading) {
+    auto [server, client] = makePair();
+    int small = 4096;
+    ASSERT_EQ(setsockopt(server.fd(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+    loop_->setTimeout(5000);
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(server)));
+    loop_->drainPending();
+    std::string expected(200 * 1024, 'w');
+    ASSERT_TRUE(loop_->sendToConnection(1, expected));
+    loop_->drainPendingWrites();
+    ASSERT_TRUE(loop_->conns_.at(1)->hasPendingWrites());
+    loop_->start();
+    std::string actual;
+    char buf[8192];
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (actual.size() < expected.size() && std::chrono::steady_clock::now() < deadline) {
+        pollfd descriptor{client.fd(), POLLIN, 0};
+        if (poll(&descriptor, 1, 20) > 0) {
+            auto n = read(client.fd(), buf, sizeof(buf));
+            if (n > 0) actual.append(buf, n);
+            if (n == 0) break;
+        }
+    }
+    loop_->stop();
+    EXPECT_EQ(actual, expected);
+    ASSERT_EQ(loop_->connectionCount(), 1);
+    EXPECT_FALSE(loop_->conns_.at(1)->hasPendingWrites());
+}
+
+TEST_F(EventLoopTest, ConcurrentProducersPreservePerProducerOrder) {
+    auto [server, client] = makePair();
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(server)));
+    loop_->drainPending();
+    std::vector<std::thread> producers;
+    for (int producer = 0; producer < 4; ++producer) {
+        producers.emplace_back([&, producer] {
+            for (int seq = 0; seq < 128; ++seq)
+                EXPECT_TRUE(loop_->sendToConnection(1, FrameCodec::encode(producer, 0, seq, "")));
+        });
+    }
+    for (auto& producer : producers) producer.join();
+    loop_->drainPendingWrites();
+    Buffer received;
+    char bytes[16384];
+    ssize_t n;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        loop_->conns_.at(1)->onWritable();
+        while ((n = read(client.fd(), bytes, sizeof(bytes))) > 0) received.write(bytes, n);
+        if (!loop_->conns_.at(1)->hasPendingWrites()) break;
+    }
+    int next[4] = {};
+    while (auto frame = FrameCodec::decode(received)) {
+        ASSERT_LT(frame->message_id, 4);
+        EXPECT_EQ(frame->sequence, next[frame->message_id]++);
+    }
+    for (auto count : next) EXPECT_EQ(count, 128);
 }

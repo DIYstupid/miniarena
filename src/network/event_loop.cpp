@@ -50,7 +50,7 @@ void EventLoop::addConnectionImpl(std::unique_ptr<Connection> conn) {
     ConnectionId id = conn->id();
 
     epoll_event ev{};
-    ev.events = EPOLLIN;
+    ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
     ev.data.fd = fd;
     if (epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) < 0) {
         spdlog::error("epoll_ctl ADD fd {} failed: {}", fd, strerror(errno));
@@ -70,6 +70,8 @@ void EventLoop::addConnectionImpl(std::unique_ptr<Connection> conn) {
 
     spdlog::debug("conn {}: added to event loop (fd={})", id, fd);
     conns_[id] = std::move(conn);
+    std::lock_guard lock(pending_writes_mtx_);
+    pending_bytes_by_conn_.emplace(id, 0);
 }
 
 void EventLoop::drainPending() {
@@ -84,33 +86,61 @@ void EventLoop::drainPending() {
 }
 
 void EventLoop::drainPendingWrites() {
-    std::unique_lock<std::mutex> lock(pending_writes_mtx_);
-    while (!pending_writes_.empty()) {
-        auto [id, data] = std::move(pending_writes_.front());
-        pending_writes_.pop();
-        lock.unlock();
+    std::queue<PendingWrite> batch;
+    std::unordered_set<ConnectionId> closes;
+    {
+        std::lock_guard lock(pending_writes_mtx_);
+        batch.swap(pending_writes_);
+        closes.swap(overflow_closes_);
+        pending_bytes_ = 0;
+        for (auto& [id, bytes] : pending_bytes_by_conn_) bytes = 0;
+        for (auto id : closes) pending_bytes_by_conn_.erase(id);
+    }
+    // A bounded snapshot prevents concurrent producers starving socket events.
+    for (auto id : closes) closeConnection(id);
+    while (!batch.empty()) {
+        auto [id, data] = std::move(batch.front());
+        batch.pop();
         auto it = conns_.find(id);
         if (it != conns_.end()) {
             it->second->sendRaw(data);
-            enableWrite(id);
+            it->second->onWritable();
+            if (it->second->hasPendingWrites()) enableWrite(id);
+            else disableWrite(id);
         }
-        lock.lock();
     }
 }
+
 void EventLoop::closeConnection(ConnectionId id) {
     auto it = conns_.find(id);
     if (it == conns_.end()) return;
 
     it->second->close();
     timer_wheel_.remove(id);
+    std::lock_guard lock(pending_writes_mtx_);
+    pending_bytes_by_conn_.erase(id);
 }
 
-void EventLoop::sendToConnection(ConnectionId id, const std::string& data) {
+bool EventLoop::sendToConnection(ConnectionId id, const std::string& data) {
+    bool accepted = false;
     {
-        std::lock_guard<std::mutex> lock(pending_writes_mtx_);
-        pending_writes_.emplace(id, data);
+        std::lock_guard lock(pending_writes_mtx_);
+        auto it = pending_bytes_by_conn_.find(id);
+        if (it == pending_bytes_by_conn_.end() || overflow_closes_.contains(id)) return false;
+        if (data.empty()) return true;
+        if (data.size() > Connection::kSendQueueMax - it->second ||
+            data.size() > kPendingBytesMax - pending_bytes_ ||
+            pending_writes_.size() >= kPendingItemsMax) {
+            overflow_closes_.insert(id);
+        } else {
+            pending_writes_.emplace(id, data);
+            pending_bytes_ += data.size();
+            it->second += data.size();
+            accepted = true;
+        }
     }
     wake();
+    return accepted;
 }
 void EventLoop::enableRead(ConnectionId id) {
     auto it = conns_.find(id);
@@ -118,7 +148,7 @@ void EventLoop::enableRead(ConnectionId id) {
 
     int fd = it->second->fd();
     epoll_event ev{};
-    ev.events = EPOLLIN | EPOLLET;
+    ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
     ev.data.fd = fd;
     epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ev);
 }
@@ -129,7 +159,7 @@ void EventLoop::enableWrite(ConnectionId id) {
 
     int fd = it->second->fd();
     epoll_event ev{};
-    ev.events = EPOLLIN | EPOLLOUT | EPOLLET;
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLET | EPOLLRDHUP;
     ev.data.fd = fd;
     epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ev);
 }
@@ -140,7 +170,7 @@ void EventLoop::disableWrite(ConnectionId id) {
 
     int fd = it->second->fd();
     epoll_event ev{};
-    ev.events = EPOLLIN | EPOLLET;
+    ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
     ev.data.fd = fd;
     epoll_ctl(epfd_, EPOLL_CTL_MOD, fd, &ev);
 }
@@ -164,15 +194,15 @@ void EventLoop::runLoop() {
 
     while (running_) {
         int n = epoll_wait(epfd_, events, kMaxEvents,
-                           static_cast<int>(TimerWheel::kTickMs));
+                           read_continuations_.empty() ? static_cast<int>(TimerWheel::kTickMs) : 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             spdlog::error("epoll_wait error: {}", strerror(errno));
             break;
         }
 
-        drainPendingWrites();
         drainPending();
+        drainPendingWrites();
         handleEvents(events, n);
 
         uint64_t now_ms = std::chrono::duration_cast<Milliseconds>(
@@ -204,19 +234,9 @@ void EventLoop::handleEvents(const epoll_event* events, int n) {
 
         auto& conn = conn_it->second;
 
-        // Readable
-        if (events[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) {
-            auto frames = conn->onReadable();
-
-            if (conn->state() == ConnectionState::CLOSING) {
-                closeConnection(id);
-            } else if (!frames.empty() && frame_cb_) {
-                frame_cb_(id, std::move(frames));
-            }
-
-            // Refresh heartbeat on successful read
-            timer_wheel_.refresh(id, heartbeat_ms_);
-        }
+        if (events[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP | EPOLLRDHUP))
+            read_continuations_.insert(id);
+        if (events[i].events & EPOLLERR) closeConnection(id);
 
         // Writable
         if (events[i].events & EPOLLOUT) {
@@ -233,6 +253,22 @@ void EventLoop::handleEvents(const epoll_event* events, int n) {
             }
         }
     }
+    auto ready = std::move(read_continuations_);
+    read_continuations_.clear();
+    for (auto id : ready) {
+        auto it = conns_.find(id);
+        if (it == conns_.end()) continue;
+        auto& conn = it->second;
+        auto frames = conn->onReadable();
+        // Deliver complete frames received before EOF before disconnect callback.
+        if (!frames.empty() && frame_cb_) frame_cb_(id, std::move(frames));
+        if (conn->shouldCleanup()) closeConnection(id);
+        else {
+            timer_wheel_.refresh(id, heartbeat_ms_);
+            if (conn->needsReadContinuation()) read_continuations_.insert(id);
+        }
+    }
+
 }
 
 void EventLoop::checkTimeouts(uint64_t now_ms) {
@@ -264,6 +300,13 @@ void EventLoop::cleanupClosed() {
             if (disconnect_cb_) disconnect_cb_(cid);
             epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
             fd_to_id_.erase(fd);
+            timer_wheel_.remove(cid);
+            read_continuations_.erase(cid);
+            {
+                std::lock_guard lock(pending_writes_mtx_);
+                pending_bytes_by_conn_.erase(cid);
+                overflow_closes_.erase(cid);
+            }
             it = conns_.erase(it);
         } else {
             ++it;

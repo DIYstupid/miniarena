@@ -1,6 +1,9 @@
 #include "connection.h"
 
 #include <spdlog/spdlog.h>
+#include <sys/socket.h>
+#include <algorithm>
+#include <cerrno>
 
 namespace miniarena {
 
@@ -16,51 +19,53 @@ Connection::Connection(ConnectionId id, Socket sock)
 std::vector<Frame> Connection::onReadable() {
     std::vector<Frame> frames;
 
-    ssize_t n = recv_buf_.readFromFd(sock_.fd());
-    if (n == 0) {
-        // Peer closed connection
-        spdlog::debug("conn {}: peer closed", id_);
-        close();
+    if (state_ == ConnectionState::CLOSING || state_ == ConnectionState::CLOSED)
         return frames;
-    }
-    if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+    read_continuation_ = false;
+    // ET requires draining to EAGAIN. Yield after a budget, with explicit owner
+    // rescheduling, so one continuously writing peer cannot monopolize the loop.
+    size_t consumed = 0;
+    char chunk[4096];
+    while (consumed < kReadBudget) {
+        ssize_t n = ::recv(sock_.fd(), chunk,
+                           std::min(sizeof(chunk), kReadBudget - consumed), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) close();
             return frames;
         }
-        spdlog::debug("conn {}: read error: {}", id_, strerror(errno));
-        close();
-        return frames;
-    }
-
-    updateActive();
-
-    // Decode all complete frames in buffer
-    while (recv_buf_.readable() >= FrameCodec::kHeaderSize) {
-        try {
-            auto frame = FrameCodec::decode(recv_buf_);
-            if (!frame.has_value()) {
-                break;  // half-packet, wait for more data
-            }
-            frames.push_back(std::move(*frame));
-        } catch (const std::runtime_error& e) {
-            spdlog::warn("conn {}: decode error: {}", id_, e.what());
-            recordIllegal();
-            if (isBanned()) {
+        if (n == 0) { close(); return frames; }
+        consumed += static_cast<size_t>(n);
+        recv_buf_.write(chunk, n);
+        updateActive();
+        while (recv_buf_.readable() >= FrameCodec::kHeaderSize) {
+            try {
+                auto frame = FrameCodec::decode(recv_buf_);
+                if (!frame) break;
+                frames.push_back(std::move(*frame));
+            } catch (const std::runtime_error& e) {
+                // A corrupt length has no safe resynchronization point.
+                spdlog::warn("conn {}: decode error: {}", id_, e.what());
+                recordIllegal();
                 close();
-                break;
+                return frames;
             }
         }
     }
-
+    read_continuation_ = true;
     return frames;
 }
 
 void Connection::onWritable() {
-    if (send_buf_.readable() == 0) return;
-    ssize_t n = send_buf_.writeToFd(sock_.fd());
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        spdlog::debug("conn {}: write error: {}", id_, strerror(errno));
+    if (state_ == ConnectionState::CLOSING || state_ == ConnectionState::CLOSED) return;
+    while (send_buf_.readable() > 0) {
+        // Do not let a reset peer terminate the process with SIGPIPE.
+        ssize_t n = ::send(sock_.fd(), send_buf_.readPtr(), send_buf_.readable(), MSG_NOSIGNAL);
+        if (n > 0) { send_buf_.skip(static_cast<size_t>(n)); continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         close();
+        return;
     }
 }
 
@@ -105,6 +110,7 @@ bool Connection::hasPendingWrites() const noexcept {
 }
 
 void Connection::updateActive() {
+    if (state_ == ConnectionState::CLOSING || state_ == ConnectionState::CLOSED) return;
     last_active_ms_ = std::chrono::duration_cast<Milliseconds>(
         Clock::now().time_since_epoch()).count();
     state_ = ConnectionState::ACTIVE;
@@ -141,10 +147,13 @@ void Connection::close() {
         return;
     }
     state_ = ConnectionState::CLOSING;
+    send_buf_.reset();
+    recv_buf_.reset();
+    read_continuation_ = false;
 }
 
 bool Connection::shouldCleanup() const noexcept {
-    // CLOSING + send queue drained → ready for cleanup
+    // close() is abortive: errors/slow peers must not wait on a send queue.
     return state_ == ConnectionState::CLOSING && send_buf_.readable() == 0;
 }
 

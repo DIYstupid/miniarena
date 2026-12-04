@@ -1,6 +1,6 @@
 # MiniArena implementation status
 
-Updated: 2026-11-01 (Asia/Hong_Kong)
+Updated: 2026-12-04 (Asia/Hong_Kong)
 
 ## Active workspace
 
@@ -8,6 +8,27 @@ Updated: 2026-11-01 (Asia/Hong_Kong)
 - Branch: `improve/server-baseline`, starting at `e178e5b`.
 - The Windows checkout at `D:\code\forwork\miniarena` is unchanged.
 - Stages 1 and 2 are recorded in a local milestone commit; no remote push has been made.
+
+## Final product target (agreed 2026-12-04)
+
+Build a room-based authoritative multiplayer server supporting both cooperative
+PvE and team PvP. These are target capabilities, not claims of completed gameplay.
+
+- PvP first: 2v2 arena, teams/spawns/respawn, kill score and time-limit result.
+- PvE next: 2-4 players cooperating against enemy waves and a final boss;
+  enemy elimination wins, party wipe or time limit loses.
+- Share sessions, room lifecycle, fixed Tick simulation, movement/damage/death,
+  state replication, reconnect and settlement. Only player entities own network
+  sessions; enemies get their commands from server AI.
+- Introduce room-specific GameMode rules and entity identity as gameplay is
+  implemented. Each room owns its simulation/AOI; modes must not duplicate the
+  networking stack. The current implementation still uses player-centric combat
+  and the old default match size; these targets are not wired into matchmaking yet.
+- Browser Canvas client with a WebSocket-to-TCP gateway for interactive demos;
+  direct TCP Go bots for automation. C++ remains the gameplay authority.
+- Acceptance: run each multiplayer mode end to end, prove room isolation and
+  input-rate-independent movement, restore a reconnecting player's snapshot,
+  persist one settlement per match, and publish reproducible load/fault results.
 
 ## Stage 1: build baseline and room transitions
 
@@ -105,27 +126,85 @@ TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R Th
 ```
 
 Remaining boundaries: synchronous database calls can block the lobby and delay
-shutdown; queue bounds/backpressure, connection epochs, AOI isolation and durable
-settlement are not implemented. Lifecycle methods are controller-thread APIs;
+shutdown; lobby/command queue bounds, connection epochs, AOI isolation and durable
+settlement are not implemented. Stage 3 below bounds network output queues only. Lifecycle methods are controller-thread APIs;
 stop() must not be called from one of the object's own callbacks. Legacy external
 EventLoop::run() remains for existing tests; production uses owned start().
+
+## Stage 3: ET networking and bounded output
+
+Completed (2026-12-04, local milestone commit):
+
+- All client sockets use epoll ET from registration. Reads drain to EAGAIN with
+  EINTR handling and incremental decoding. A 64 KiB per-connection read budget
+  yields to other connections; an owner-only continuation set schedules the next
+  pass without waiting for another network edge. Incomplete frames survive yields.
+- Writes drain to EAGAIN/empty and preserve unsent bytes across partial writes.
+  MSG_NOSIGNAL prevents a closed peer from terminating the process with SIGPIPE.
+- Cross-thread output admission is limited to 256 KiB per connection per pending
+  batch, 4 MiB and 4096 items per EventLoop pending queue. The IO thread consumes
+  a bounded snapshot so producers cannot keep it in an endless drain loop.
+  A snapshot and a newly filling queue can coexist: up to 8 MiB of payload per
+  loop here, plus up to 256 KiB per connection's send buffer and container overhead.
+  These are separate bounds, not a single global memory cap.
+- sendToConnection returns false for unregistered connections or overflow.
+  Overflow schedules an IO-owner close for the connection whose admission failed;
+  it does not silently discard a frame and continue that connection. Under global
+  saturation even a healthy connection can be rejected; these fixed limits are
+  initial policy values, not performance-tuned capacity claims.
+- close() now aborts pending output, enabling immediate owner cleanup after peer
+  EOF, errors, timeout or overflow. This intentionally does not implement graceful
+  half-close/request-response flushing. Complete frames read before EOF are
+  delivered to the frame callback before the disconnect callback.
+- Invalid frame lengths close immediately because there is no safe stream
+  resynchronization point; the old repeated decode of the same invalid header is
+  removed. Closing connections cannot be reactivated by updateActive().
+
+Validation:
+
+- Full Debug build succeeds; all 14 local CTest entries pass.
+- Added 11 cases across Connection/EventLoop: maximum-sized frame and budget
+  continuation, partial-write byte integrity, peer-close/SIGPIPE, reclaimable
+  slow-peer overflow, ET continuation without another edge, frame-before-FIN
+  callback ordering, per-connection overflow isolation, message-count/global-byte
+  bounds, EPOLLOUT recovery when a slow peer resumes reading, and four concurrent
+  producers preserving their individual message order.
+- Updated close/invalid-length expectations and fixed socket ownership in the
+  Connection test fixture (no double-close).
+- Connection, EventLoop and ThreadLifecycle pass ASan and TSan. TSan uses the
+  previously documented process-local setarch workaround. These are focused
+  tests, not a guarantee of race freedom under arbitrary workloads.
+- External-storage tests, complete PvE/PvP gameplay and load benchmarks remain
+  unverified/unimplemented. Lobby, command and accepted-connection queues still
+  need their own admission/backpressure policy; output limits do not solve those.
+
+Reproduce focused networking checks (build each target first):
+
+```bash
+cmake --build build/asan --target test_connection test_event_loop test_thread_lifecycle -j 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir build/asan -R '^(Connection|EventLoop|ThreadLifecycle)$' --output-on-failure
+cmake --build build/tsan --target test_connection test_event_loop test_thread_lifecycle -j 4
+TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(Connection|EventLoop|ThreadLifecycle)$' --output-on-failure
+```
 
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
    Validate the full server path with isolated databases during end-to-end setup.
-2. Correct ET read/write draining and bound cross-thread queues. Add large-frame,
-   partial-write, peer-close and slow-reader tests.
+2. ET read/write and network output limits are implemented in Stage 3. Follow up
+   with lobby/command/accept admission policies before claiming end-to-end bounds.
 3. Make simulation authoritative: one movement integration per player per Tick,
    valid finite inputs, room-local AOI and increasing Tick IDs. Verify isolation
    and invariance to input rate.
 4. Separate connection state from game state; implement connection epochs,
    reconnect snapshots and real, idempotent battle settlement. Provision isolated
    storage and run full login/match/ready/battle/reconnect/settlement tests.
-5. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway
+5. Implement the shared entity/GameMode structure, complete 2v2 PvP, then add
+   cooperative PvE waves/AI/boss and mode-specific end conditions.
+6. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway
    translates protocols only; gameplay authority stays in C++. Keep the existing
    Go bots on direct TCP for load tests.
-6. Publish reproducible load profiles and fault scenarios, recording hardware,
+7. Publish reproducible load profiles and fault scenarios, recording hardware,
    revision, build mode, input frequency, active rooms and measurement boundaries.
 
 No browser client, gateway or performance optimization has been implemented yet.

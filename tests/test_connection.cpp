@@ -23,7 +23,9 @@ protected:
     }
 
     Connection makeServerConn() {
-        return Connection(1, Socket(server_fd));
+        int fd = server_fd;
+        server_fd = -1; // Transfer ownership; avoid a second close in TearDown.
+        return Connection(1, Socket(fd));
     }
 
     void clientSend(const std::string& data) {
@@ -133,20 +135,17 @@ TEST_F(ConnectionTest, SendQueueLimitClosesConnection) {
     EXPECT_EQ(conn.state(), ConnectionState::CLOSING);
 }
 
-TEST_F(ConnectionTest, IllegalMessagesCauseBan) {
+TEST_F(ConnectionTest, InvalidLengthClosesWithoutDecodeRetry) {
     auto conn = makeServerConn();
 
     // Craft a frame with invalid total_length
     char bad[18] = {};
     *reinterpret_cast<uint32_t*>(bad) = htonl(4);  // total_length < 18
 
-    // Send multiple illegal frames
-    for (uint32_t i = 0; i < Connection::kMaxIllegalCount; ++i) {
-        clientSend(std::string(bad, sizeof(bad)));
-        conn.onReadable();
-    }
+    clientSend(std::string(bad, sizeof(bad)));
+    conn.onReadable();
+    EXPECT_TRUE(conn.shouldCleanup());
 
-    EXPECT_TRUE(conn.isBanned());
     EXPECT_EQ(conn.state(), ConnectionState::CLOSING);
 }
 
@@ -187,11 +186,64 @@ TEST_F(ConnectionTest, CloseWithoutPendingWritesGoesToClosing) {
     EXPECT_TRUE(conn.shouldCleanup());  // no pending writes, ready to go
 }
 
-TEST_F(ConnectionTest, CloseWithPendingWritesStaysInClosing) {
+TEST_F(ConnectionTest, CloseDiscardsPendingWrites) {
     auto conn = makeServerConn();
     conn.sendFrame(1002, 0, 0, "data");
     conn.close();
     EXPECT_EQ(conn.state(), ConnectionState::CLOSING);
-    EXPECT_TRUE(conn.hasPendingWrites());
-    EXPECT_FALSE(conn.shouldCleanup());  // pending writes, not ready
+    EXPECT_FALSE(conn.hasPendingWrites());
+    EXPECT_TRUE(conn.shouldCleanup());
+}
+
+TEST_F(ConnectionTest, LargeFrameDrainsAcrossReadBudget) {
+    auto conn = makeServerConn();
+    const std::string payload(FrameCodec::kMaxPayload, 'L');
+    clientSend(FrameCodec::encode(4001, 0, 12, payload));
+    auto frames = conn.onReadable();
+    EXPECT_TRUE(conn.needsReadContinuation());
+    EXPECT_TRUE(frames.empty());
+    frames = conn.onReadable();
+    ASSERT_EQ(frames.size(), 1);
+    EXPECT_EQ(frames[0].payload, payload);
+    EXPECT_FALSE(conn.needsReadContinuation());
+}
+
+TEST_F(ConnectionTest, PartialWritesPreserveBytesUntilPeerReads) {
+    auto conn = makeServerConn();
+    int small = 4096;
+    ASSERT_EQ(setsockopt(conn.fd(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)), 0);
+    std::string expected(200 * 1024, 'x');
+    for (size_t i = 0; i < expected.size(); ++i) expected[i] = char(i % 251);
+    conn.sendRaw(expected);
+    conn.onWritable();
+    ASSERT_TRUE(conn.hasPendingWrites());
+    std::string actual;
+    char buf[8192];
+    for (int i = 0; i < 1000 && (conn.hasPendingWrites() || actual.size() < expected.size()); ++i) {
+        ssize_t n;
+        while ((n = read(client_fd, buf, sizeof(buf))) > 0) actual.append(buf, n);
+        conn.onWritable();
+    }
+    EXPECT_FALSE(conn.hasPendingWrites());
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_F(ConnectionTest, WriteAfterPeerCloseDoesNotRaiseSigpipe) {
+    auto conn = makeServerConn();
+    conn.sendRaw("pending");
+    close(client_fd);
+    client_fd = -1;
+    conn.onWritable();
+    EXPECT_TRUE(conn.shouldCleanup());
+    EXPECT_FALSE(conn.hasPendingWrites());
+}
+
+TEST_F(ConnectionTest, SlowReaderOverflowIsImmediatelyReclaimable) {
+    auto conn = makeServerConn();
+    conn.sendRaw(std::string(Connection::kSendQueueMax, 'x'));
+    conn.sendRaw("overflow");
+    EXPECT_TRUE(conn.shouldCleanup());
+    EXPECT_FALSE(conn.hasPendingWrites());
+    conn.updateActive(); // Activity must not resurrect a closing connection.
+    EXPECT_TRUE(conn.shouldCleanup());
 }

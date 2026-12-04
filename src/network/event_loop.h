@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <thread>
 
@@ -38,7 +39,11 @@ public:
     void closeConnection(ConnectionId conn_id);
 
     // Queue data for sending and enable EPOLLOUT (thread-safe).
-    void sendToConnection(ConnectionId conn_id, const std::string& data);
+    // False: unknown/closing connection or overflow. Overflow schedules abort
+    // on the IO owner; reliable frames are never silently dropped then continued.
+    bool sendToConnection(ConnectionId conn_id, const std::string& data);
+    static constexpr size_t kPendingBytesMax = 4 * 1024 * 1024;
+    static constexpr size_t kPendingItemsMax = 4096;
 
     // --- Event registration ---
     void enableRead(ConnectionId conn_id);
@@ -93,6 +98,12 @@ public:
 private:
     void runLoop();
     std::thread thread_;
+    // Protected by pending_writes_mtx_; keys only exist for registered sockets.
+    std::unordered_map<ConnectionId, size_t> pending_bytes_by_conn_;
+    std::unordered_set<ConnectionId> overflow_closes_;
+    size_t pending_bytes_ = 0;
+    // IO-owner only: runnable reads left over after the per-dispatch budget.
+    std::unordered_set<ConnectionId> read_continuations_;
 };
 
 }  // namespace miniarena

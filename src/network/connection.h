@@ -15,7 +15,7 @@ namespace miniarena {
 enum class ConnectionState {
     CONNECTED,   // Just established
     ACTIVE,      // Normal communication
-    CLOSING,     // Shutting down (flush send queue)
+    CLOSING,     // Abortive close; owner removes socket
     CLOSED,      // Ready for cleanup
 };
 
@@ -53,7 +53,10 @@ public:
     [[nodiscard]] bool rateLimitExceeded(uint32_t max_per_sec);
 
     // --- Lifecycle ---
+    // Abort queued output; this is not a graceful application-level logout.
     void close();
+    bool needsReadContinuation() const noexcept { return read_continuation_; }
+    static constexpr size_t kReadBudget = 64 * 1024;
     [[nodiscard]] bool shouldCleanup() const noexcept;
 
     // --- Accessors ---
@@ -73,6 +76,7 @@ private:
     Socket          sock_;
     ConnectionState state_ = ConnectionState::CONNECTED;
 
+    bool read_continuation_ = false;
     Buffer recv_buf_;
     Buffer send_buf_;
 
