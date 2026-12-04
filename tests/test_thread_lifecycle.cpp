@@ -122,7 +122,7 @@ TEST(ThreadLifecycle, WorkerCopiesRoomIdentityAndJoinsBeforeCallbackLifetimeEnds
     LogicWorker worker(0);
     std::promise<void> first_message;
     auto ready = first_message.get_future();
-    worker.setSendCallback([&](PlayerId, uint32_t, const std::string&) {
+    worker.setSendCallback([&](PlayerId, RoomId, uint64_t, uint32_t, const std::string&) {
         if (sent.fetch_add(1) == 0) first_message.set_value();
     });
     worker.start();

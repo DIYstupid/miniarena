@@ -10,6 +10,7 @@ namespace miniarena {
 // Combat attributes for a player inside a battle room.
 struct BattlePlayer {
     PlayerId id = 0;
+    uint64_t connection_epoch = 1;
     std::string username;
 
     // Position & direction

@@ -51,6 +51,7 @@ void BattleManager::startBattle(Room* room, SessionManager* sessions) {
     for (auto& [pid, info] : room->players()) {
         BattlePlayer bp;
         bp.id       = pid;
+        if (auto* session = sessions->getByPlayer(pid)) bp.connection_epoch = session->connection_epoch;
         bp.username = info.username;
         // Spread players in a small area
         bp.pos_x = static_cast<float>(bp_map.size() * 50.0f);
@@ -98,9 +99,8 @@ void BattleManager::endBattle(RoomId room_id, RoomManager* rooms,
     end_notify.SerializeToString(&end_data);
 
     for (auto& [pid, info] : room->players()) {
-        if (send_cb_) {
-            send_cb_(pid, 6001, end_data);
-        }
+        if (auto* s = sessions->getByPlayer(pid); s && s->isOnline())
+            sessions->sendTo(s->conn_id, 6001, end_data);
 
         // Settlement notify (simplified)
         miniarena::BattleSettlementNotify settle;
@@ -113,9 +113,8 @@ void BattleManager::endBattle(RoomId room_id, RoomManager* rooms,
         std::string settle_data;
         settle.SerializeToString(&settle_data);
 
-        if (send_cb_) {
-            send_cb_(pid, 6002, settle_data);
-        }
+        if (auto* s = sessions->getByPlayer(pid); s && s->isOnline())
+            sessions->sendTo(s->conn_id, 6002, settle_data);
 
         // Update session
         auto* s = sessions->getByPlayer(pid);
@@ -142,24 +141,18 @@ void BattleManager::dispatchCommand(RoomId room_id, Command cmd) {
     it->second->pushCommand(std::move(cmd));
 }
 
-void BattleManager::onPlayerDisconnect(PlayerId player_id, RoomId room_id) {
+void BattleManager::onPlayerDisconnect(PlayerId player_id, RoomId room_id, uint64_t epoch) {
     auto it = room_to_worker_.find(room_id);
     if (it == room_to_worker_.end()) return;
-    it->second->markDisconnected(player_id, room_id);
+    it->second->markDisconnected(player_id, room_id, epoch);
     spdlog::info("Battle: player {} disconnected from room {}", player_id, room_id);
 }
 
-void BattleManager::sendSnapshot(PlayerId player_id, RoomId room_id) {
-    auto it = room_to_worker_.find(room_id);
-    if (it == room_to_worker_.end()) return;
-
-    std::string snapshot = it->second->getSnapshot(room_id);
-    if (snapshot.empty()) return;
-
-    if (send_cb_) {
-        send_cb_(player_id, 5003, snapshot);
-    }
-    spdlog::info("Battle: sent snapshot to player {} for room {}", player_id, room_id);
+void BattleManager::reconnect(PlayerId player, RoomId room, uint64_t epoch,
+                               std::function<void(bool, std::string)> completion) {
+    auto it = room_to_worker_.find(room);
+    if (it == room_to_worker_.end()) { completion(false, {}); return; }
+    it->second->reconnect(player, room, epoch, std::move(completion));
 }
 
 std::vector<SettlementEntry> BattleManager::computeSettlement(

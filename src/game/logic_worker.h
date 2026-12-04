@@ -23,7 +23,7 @@ namespace miniarena {
 class Room;
 
 // Operation types for thread-safe async dispatch to LogicWorker.
-enum class RoomOp : uint8_t { AddRoom, RemoveRoom, MarkDisconnected };
+enum class RoomOp : uint8_t { AddRoom, RemoveRoom, MarkDisconnected, Reconnect };
 
 struct PendingOp {
     RoomOp type;
@@ -31,6 +31,8 @@ struct PendingOp {
     PlayerId player_id = 0;
     // Owned pointer for addRoom data (to avoid copying std::unordered_map in variant)
     std::shared_ptr<void> data;  // actually std::unordered_map<PlayerId, BattlePlayer>
+    uint64_t epoch = 1;
+    std::function<void(bool, std::string)> completion;
 };
 
 // A single logic thread that owns a set of rooms.
@@ -56,11 +58,13 @@ public:
     void pushCommand(Command cmd);
 
     // P5: Reconnect support (thread-safe: enqueues operation)
-    void markDisconnected(PlayerId player_id, RoomId room_id);
+    void markDisconnected(PlayerId player_id, RoomId room_id, uint64_t epoch = 1);
+    void reconnect(PlayerId player, RoomId room, uint64_t epoch,
+                   std::function<void(bool, std::string)> completion);
     std::string getSnapshot(RoomId room_id) const;
 
     // Send callback for broadcasting to connections
-    using SendCallback = std::function<void(PlayerId, uint32_t, const std::string&)>;
+    using SendCallback = std::function<void(PlayerId, RoomId, uint64_t, uint32_t, const std::string&)>;
     void setSendCallback(SendCallback cb);
     [[nodiscard]] int id() const noexcept { return id_; }
 

@@ -50,7 +50,7 @@ RoomId MatchManager::tryMatch(int mode) {
 
             PlayerId pid = *pid_opt;
             auto* s = sessions_->getByPlayer(pid);
-            if (!s) continue;
+            if (!s || s->state != SessionState::MATCHING || s->match_mode != mode) continue;
 
             rooms_->getRoom(room_id)->addPlayer(pid, s->username);
             sessions_->setState(s->session_id, SessionState::IN_ROOM);

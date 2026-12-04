@@ -97,11 +97,12 @@ void GameServer::initBusiness() {
     });
 
     // Worker never dereferences a lobby-owned Session.
-    battle_mgr_->setSendCallback([this](PlayerId player_id, uint32_t msg_id,
-                                         const std::string& payload) {
-        lobby_.post([this, player_id, msg_id, payload] {
+    battle_mgr_->setSendCallback([this](PlayerId player_id, RoomId room, uint64_t epoch,
+                                         uint32_t msg_id, const std::string& payload) {
+        lobby_.post([this, player_id, room, epoch, msg_id, payload] {
+            if (!sessions_->acceptsBattleDelivery(player_id, room, epoch)) return;
             auto* s = sessions_->getByPlayer(player_id);
-            if (s) sendResponse(s->conn_id, msg_id, payload);
+            sendResponse(s->conn_id, msg_id, payload);
         });
     });
     battle_mgr_->start();
@@ -132,11 +133,13 @@ void GameServer::initNetwork() {
             lobby_.post([this, conn_id] {
                 auto* s = sessions_->getByConn(conn_id);
                 if (!s) return;
-                const bool in_battle = s->state == SessionState::IN_BATTLE;
+                const bool in_battle = s->state == SessionState::IN_BATTLE ||
+                    (s->state == SessionState::RECONNECTING && s->resume_state == SessionState::IN_BATTLE);
+                const auto epoch = s->connection_epoch;
                 const auto player = s->player_id;
                 const auto room = s->current_room;
                 sessions_->markDisconnected(conn_id);
-                if (in_battle && room > 0) battle_mgr_->onPlayerDisconnect(player, room);
+                if (in_battle && room > 0) battle_mgr_->onPlayerDisconnect(player, room, epoch);
             });
         });
     }
@@ -163,6 +166,7 @@ void GameServer::registerHandlers() {
         miniarena::LoginResponse resp;
         resp.set_error_code(result.error_code);
         resp.set_session_id(result.session_id);
+        resp.set_player_id(result.player_id);
         resp.set_error_msg(result.error_msg);
 
         std::string data;
@@ -196,7 +200,7 @@ void GameServer::registerHandlers() {
     // MatchStart (2001)
     router_->registerHandler(2001, [this](ConnectionId conn_id, const Frame& frame) {
         auto* s = sessions_->getByConn(conn_id);
-        if (!s) {
+        if (!s || s->state != SessionState::IN_LOBBY) {
             miniarena::MatchStartResponse resp;
             resp.set_error_code(20002);
             resp.set_error_msg("Not logged in");
@@ -222,7 +226,7 @@ void GameServer::registerHandlers() {
     // MatchCancel (2003)
     router_->registerHandler(2003, [this](ConnectionId conn_id, const Frame&) {
         auto* s = sessions_->getByConn(conn_id);
-        if (!s) return;
+        if (!s || s->state != SessionState::MATCHING) return;
         matcher_->leaveQueue(s->player_id);
     });
 
@@ -231,7 +235,7 @@ void GameServer::registerHandlers() {
         auto* s = sessions_->getByConn(conn_id);
         miniarena::EnterRoomResponse resp;
 
-        if (!s) {
+        if (!s || (s->state != SessionState::IN_LOBBY && s->state != SessionState::IN_ROOM)) {
             resp.set_error_code(20002);
             resp.set_error_msg("Not logged in");
         } else {
@@ -248,6 +252,7 @@ void GameServer::registerHandlers() {
                 if (err == 0) {
                     resp.set_room_id(req.room_id());
                     sessions_->setCurrentRoom(s->session_id, req.room_id());
+                    sessions_->setState(s->session_id, SessionState::IN_ROOM);
                 }
             }
         }
@@ -260,13 +265,18 @@ void GameServer::registerHandlers() {
     // PlayerReady (3003)
     router_->registerHandler(3003, [this](ConnectionId conn_id, const Frame&) {
         auto* s = sessions_->getByConn(conn_id);
-        if (!s || s->current_room == 0) return;
+        if (!s || s->state != SessionState::IN_ROOM || s->current_room == 0) return;
 
         auto* room = rooms_->getRoom(s->current_room);
         if (!room) return;
 
         room->playerReady(s->player_id);
 
+        // Do not start a room whose ready members have lost their transport.
+        for (const auto& [pid, info] : room->players()) {
+            auto* member = sessions_->getByPlayer(pid);
+            if (!member || !member->isOnline()) return;
+        }
         // If all ready, start battle
         if (room->startBattle()) {
             battle_mgr_->startBattle(room, sessions_.get());
@@ -298,6 +308,7 @@ void GameServer::registerHandlers() {
         cmd.type = CommandType::MOVE;
         cmd.player_id = s->player_id;
         cmd.sequence = frame.sequence;
+        cmd.connection_epoch = s->connection_epoch;
         cmd.move_dir_x = req.direction_x();
         cmd.move_dir_y = req.direction_y();
         battle_mgr_->dispatchCommand(s->current_room, cmd);
@@ -315,6 +326,7 @@ void GameServer::registerHandlers() {
         cmd.type = CommandType::ATTACK;
         cmd.player_id = s->player_id;
         cmd.sequence = frame.sequence;
+        cmd.connection_epoch = s->connection_epoch;
         cmd.target_id = req.target_id();
         battle_mgr_->dispatchCommand(s->current_room, cmd);
     });
@@ -331,6 +343,7 @@ void GameServer::registerHandlers() {
         cmd.type = CommandType::SKILL;
         cmd.player_id = s->player_id;
         cmd.sequence = frame.sequence;
+        cmd.connection_epoch = s->connection_epoch;
         cmd.skill_id = req.skill_id();
         cmd.target_id = req.target_id();
         cmd.skill_target_x = req.target_x();
@@ -343,23 +356,49 @@ void GameServer::registerHandlers() {
         miniarena::ReconnectRequest req;
         if (!req.ParseFromString(frame.payload)) return;
 
-        auto result = sessions_->tryReconnect(req.session_id(), conn_id);
-
-        miniarena::ReconnectResponse resp;
-        resp.set_error_code(result.error_code);
-        resp.set_error_msg(result.error_msg);
-
-        std::string data;
-        resp.SerializeToString(&data);
-        sendResponse(conn_id, 5002, data);
-
-        // If reconnected and in battle, send snapshot
-        if (result.error_code == 0) {
-            auto* s = sessions_->getBySession(result.session_id);
-            if (s && s->state == SessionState::IN_BATTLE && s->current_room > 0) {
-                battle_mgr_->sendSnapshot(s->player_id, s->current_room);
-            }
+        // room_id is only a client hint: the session owns authoritative routing.
+        auto* previous = sessions_->getBySession(req.session_id());
+        if (!previous || previous->player_id != req.player_id()) {
+            miniarena::ReconnectResponse denied;
+            denied.set_error_code(20002);
+            denied.set_error_msg("Session identity mismatch");
+            sendResponse(conn_id, 5002, denied.SerializeAsString());
+            return;
         }
+        auto result = sessions_->tryReconnect(req.session_id(), conn_id);
+        if (result.error_code != 0) {
+            miniarena::ReconnectResponse response;
+            response.set_error_code(result.error_code);
+            response.set_error_msg(result.error_msg);
+            sendResponse(conn_id, 5002, response.SerializeAsString());
+            return;
+        }
+        auto* s = sessions_->getBySession(result.session_id);
+        const auto sid = s->session_id, epoch = s->connection_epoch;
+        if (s->resume_state != SessionState::IN_BATTLE) {
+            auto* room = rooms_->getRoom(s->current_room);
+            bool room_exists = s->resume_state == SessionState::IN_ROOM && room && room->players().contains(s->player_id);
+            sessions_->finishReconnect(sid, epoch, room_exists);
+            miniarena::ReconnectResponse response;
+            sendResponse(conn_id, 5002, response.SerializeAsString());
+            return;
+        }
+        battle_mgr_->reconnect(s->player_id, s->current_room, epoch,
+            [this, sid, epoch, conn_id](bool restored, std::string snapshot) {
+                lobby_.post([this, sid, epoch, conn_id, restored, snapshot = std::move(snapshot)] {
+                    auto* current = sessions_->getBySession(sid);
+                    const bool battle_restored = restored && current && current->resume_state == SessionState::IN_BATTLE;
+                    if (!sessions_->finishReconnect(sid, epoch, battle_restored)) return;
+                    miniarena::ReconnectResponse response;
+                    if (!battle_restored) {
+                        response.set_error_code(40001);
+                        response.set_error_msg("Battle unavailable; session restored to lobby");
+                    }
+                    // FIFO enqueue: acknowledgement, snapshot, then worker Tick messages.
+                    sendResponse(conn_id, 5002, response.SerializeAsString());
+                    if (battle_restored) sendResponse(conn_id, 5003, snapshot);
+                });
+            });
     });
 }
 

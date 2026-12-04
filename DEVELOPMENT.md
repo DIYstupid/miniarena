@@ -246,6 +246,77 @@ cmake --build build/tsan --target test_tick_engine test_logic_worker test_thread
 TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(TickEngine|WorkerSimulation|ThreadLifecycle)$' --output-on-failure
 ```
 
+## Stage 5: reconnect barrier and connection generations
+
+Completed (2026-12-04, local milestone commit):
+
+- Sessions keep gameplay resume state separately from transport loss. Disconnect
+  removes the old connection mapping immediately; duplicate old disconnects cannot
+  extend the reconnect deadline. The deadline uses disconnected_at, not heartbeat
+  activity, and rejects at exactly 30 seconds.
+- Rebinding increments a server-owned connection_epoch and enters RECONNECTING.
+  Only a matching session/epoch completion may restore IN_BATTLE. Occupied new
+  connections, parallel reconnect attempts and stale completion callbacks are
+  rejected. Gameplay transitions while offline update resume_state without
+  resurrecting the transport.
+- Worker reconnect operations check room/player membership and the grace period,
+  clear the disconnected marker, stop old movement and reset sequence dedup for
+  the new generation. Commands and disconnect operations carry epochs; old queued
+  input and delayed close events cannot control the new connection.
+- The worker generates a snapshot at its operation boundary before subsequent
+  Tick output. Its callback posts to the lobby, which sends 5002 acknowledgement,
+  then 5003 snapshot, then accepts new-epoch 4004 state messages. Worker deliveries
+  carry room and epoch and are validated against the current lobby Session.
+  This is server enqueue ordering; network overflow/disconnect can still prevent
+  delivery. Clients must wait for successful acknowledgement and snapshot before
+  sending battle input; sequence numbers may restart after reconnect.
+- ReconnectRequest must contain session_id and matching player_id. The supplied
+  room_id is advisory only; session state determines the authoritative room, even
+  if the battle ended while offline. LoginResponse now includes player_id.
+- Missing/expired battle restoration returns 40001 and restores the session to
+  the lobby. Existing waiting-room membership may be resumed; interrupted matching
+  returns to the lobby. Matcher now skips stale/non-matching queue entries so it
+  cannot overwrite a reconnecting session. Complete queue dedup/refill is deferred.
+- Password login cannot replace an active or grace-period battle identity. After
+  expiry, a fresh password login is permitted. Ready rooms require online members.
+  Existing settlement messages use the lobby's direct session send path so the
+  new worker-delivery gate does not discard them after transitioning to the lobby.
+
+Validation:
+
+- Full Debug build succeeds and all 16 local CTest entries pass.
+- Added 11 storage-free Reconnect cases: snapshot barrier state, generation gates,
+  delayed old close/completion, exact deadline and heartbeat independence, occupied
+  connections/parallel attempts, missing battle fallback, duplicate login, missing
+  worker room, stale input/sequence restart, offline battle end, fresh login after
+  expiry, and lobby/worker acknowledgement-snapshot-Tick ordering.
+- Account lookup and clock injection make session tests deterministic; production
+  still uses the existing MySQL/Redis path. Updated the external-storage test's
+  expected intermediate RECONNECTING state, but did not run that database suite.
+- Reconnect, WorkerSimulation and ThreadLifecycle pass ASan and TSan (the existing
+  process-local setarch workaround is still needed for TSan).
+
+Boundaries:
+
+- Tests exercise session/worker/lobby components, not a database-backed socket
+  reconnect end to end. MySQL/Redis provisioning and that demo remain pending.
+- Resume state and epochs are authoritative in process memory; no process-crash
+  recovery, cross-server migration or durable missed-event replay is implemented.
+- The existing session_id remains the bearer credential. This stage does not add
+  TLS, secure token rotation or password hashing. Snapshots are currently full-room
+  snapshots, whereas normal Tick messages contain only the recipient's AOI.
+- Match settlement still has placeholder statistics/storage writes. Real result
+  capture and idempotent persistence are the next stage, before mode completion.
+
+Reproduce focused checks:
+
+```bash
+cmake --build build/asan --target test_reconnect test_logic_worker test_thread_lifecycle -j 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir build/asan -R '^(Reconnect|WorkerSimulation|ThreadLifecycle)$' --output-on-failure
+cmake --build build/tsan --target test_reconnect test_logic_worker test_thread_lifecycle -j 4
+TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(Reconnect|WorkerSimulation|ThreadLifecycle)$' --output-on-failure
+```
+
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
@@ -255,9 +326,9 @@ TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^
 3. Stage 4 implements fixed-step movement, finite inputs, room-local AOI and Tick
    IDs with isolation/input-rate regression tests. Add bounded command admission
    and measure scheduling behavior under load later.
-4. Separate connection state from game state; implement connection epochs,
-   reconnect snapshots and real, idempotent battle settlement. Provision isolated
-   storage and run full login/match/ready/battle/reconnect/settlement tests.
+4. Stage 5 implements connection generations and ordered reconnect snapshots.
+   Next capture real battle results and implement idempotent settlement. Provision
+   isolated storage and run full login/match/ready/battle/reconnect/settlement tests.
 5. Implement the shared entity/GameMode structure, complete 2v2 PvP, then add
    cooperative PvE waves/AI/boss and mode-specific end conditions.
 6. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway

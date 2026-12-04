@@ -88,10 +88,19 @@ void LogicWorker::removeRoom(RoomId room_id) {
     pending_cv_.notify_one();
 }
 
-void LogicWorker::markDisconnected(PlayerId player_id, RoomId room_id) {
+void LogicWorker::markDisconnected(PlayerId player_id, RoomId room_id, uint64_t epoch) {
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_ops_.push({RoomOp::MarkDisconnected, room_id, player_id, nullptr});
+        pending_ops_.push({RoomOp::MarkDisconnected, room_id, player_id, nullptr, epoch});
+    }
+    pending_cv_.notify_one();
+}
+
+void LogicWorker::reconnect(PlayerId player, RoomId room, uint64_t epoch,
+                            std::function<void(bool, std::string)> completion) {
+    {
+        std::lock_guard lock(pending_mtx_);
+        pending_ops_.push({RoomOp::Reconnect, room, player, nullptr, epoch, std::move(completion)});
     }
     pending_cv_.notify_one();
 }
@@ -120,7 +129,10 @@ void LogicWorker::drainPendingOps() {
             break;
         case RoomOp::MarkDisconnected:
             if (auto it = rooms_.find(op.room_id); it != rooms_.end()) {
-                if (auto player = it->second.players.find(op.player_id); player != it->second.players.end()) {
+                auto player = it->second.players.find(op.player_id);
+                if (player == it->second.players.end() || player->second.connection_epoch != op.epoch ||
+                    it->second.disconnected.contains(op.player_id)) break;
+                {
                     player->second.moving = false;
                     player->second.dir_x = player->second.dir_y = 0;
                 }
@@ -128,6 +140,30 @@ void LogicWorker::drainPendingOps() {
                     std::chrono::steady_clock::now();
             }
             break;
+        case RoomOp::Reconnect: {
+            bool restored = false;
+            auto room = rooms_.find(op.room_id);
+            if (room != rooms_.end()) {
+                auto& rs = room->second;
+                auto p = rs.players.find(op.player_id);
+                auto disconnected = rs.disconnected.find(op.player_id);
+                if (p != rs.players.end() && op.epoch > p->second.connection_epoch &&
+                    disconnected != rs.disconnected.end() &&
+                    std::chrono::steady_clock::now() - disconnected->second < std::chrono::seconds(30)) {
+                    p->second.connection_epoch = op.epoch;
+                    p->second.moving = false;
+                    p->second.dir_x = p->second.dir_y = 0;
+                    rs.engine.resetSequence(op.player_id);
+                    rs.disconnected.erase(disconnected);
+                    restored = true;
+                }
+            }
+            wlock.unlock();
+            // Completion is enqueued before any subsequent Tick delivery.
+            auto snapshot = restored ? getSnapshot(op.room_id) : std::string{};
+            if (op.completion) op.completion(restored, std::move(snapshot));
+            break;
+        }
         }
 
         lock.lock();
@@ -146,7 +182,7 @@ void LogicWorker::tick() {
     // Route once, rather than scanning every worker command in every room.
     std::unordered_map<RoomId, std::vector<Command>> by_room;
     for (auto& cmd : cmd_queue_.drain()) by_room[cmd.room_id].push_back(std::move(cmd));
-    struct Outbound { PlayerId recipient; uint32_t message; std::string payload; };
+    struct Outbound { PlayerId recipient; RoomId room; uint64_t epoch; uint32_t message; std::string payload; };
     std::vector<Outbound> outbound;
     {
         std::unique_lock<std::shared_mutex> lock(rooms_mtx_);
@@ -162,7 +198,9 @@ void LogicWorker::tick() {
             }
             auto& cmds = by_room[room_id];
             std::erase_if(cmds, [&](const Command& cmd) {
-                return rs.disconnected.contains(cmd.player_id);
+                auto p = rs.players.find(cmd.player_id);
+                return p == rs.players.end() || rs.disconnected.contains(cmd.player_id) ||
+                       p->second.connection_epoch != cmd.connection_epoch;
             });
             // Expand legacy broadcaster room sentinel here, while the owning
             // room is known. No recipient 0 escapes to the session layer.
@@ -170,9 +208,9 @@ void LogicWorker::tick() {
             room_bc.setSendCallback([&](PlayerId recipient, uint32_t message, const std::string& data) {
                 if (recipient == 0) {
                     for (const auto& [pid, player] : rs.players)
-                        if (!rs.disconnected.contains(pid)) outbound.push_back({pid, message, data});
+                        if (!rs.disconnected.contains(pid)) outbound.push_back({pid, room_id, player.connection_epoch, message, data});
                 } else if (rs.players.contains(recipient) && !rs.disconnected.contains(recipient)) {
-                    outbound.push_back({recipient, message, data});
+                    outbound.push_back({recipient, room_id, rs.players.at(recipient).connection_epoch, message, data});
                 }
             });
             rs.engine.processTick(rs.players, std::move(cmds), &room_bc, &rs.aoi);
@@ -194,13 +232,13 @@ void LogicWorker::tick() {
                     ps->set_max_hp(bp.max_hp);
                     ps->set_alive(bp.alive);
                 }
-                outbound.push_back({recipient, 4004, state.SerializeAsString()});
+                outbound.push_back({recipient, room_id, player.connection_epoch, 4004, state.SerializeAsString()});
             }
         }
     }
     // Snapshot readers and callbacks may now safely acquire rooms_mtx_.
     if (send_cb_) for (const auto& msg : outbound)
-        send_cb_(msg.recipient, msg.message, msg.payload);
+        send_cb_(msg.recipient, msg.room, msg.epoch, msg.message, msg.payload);
 }
 
 std::string LogicWorker::getSnapshot(RoomId room_id) const {

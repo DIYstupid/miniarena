@@ -51,6 +51,8 @@ public:
         Broadcaster* bc,
         AoiGrid* aoi);
 
+    void resetSequence(PlayerId player) { last_seq_.erase(player); }
+
 private:
     // Movement
     void processMove(BattlePlayer& p, float dir_x, float dir_y, float dt_sec);

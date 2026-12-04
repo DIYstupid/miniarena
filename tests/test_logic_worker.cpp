@@ -25,7 +25,7 @@ TEST(WorkerSimulation, RoomsAndAoiStayIsolatedWithOneStatePerRecipientPerTick) {
     std::promise<void> done; auto ready = done.get_future();
     bool signaled = false;
     std::set<std::tuple<PlayerId, uint64_t, uint64_t>> deliveries;
-    worker.setSendCallback([&](PlayerId recipient, uint32_t message, const std::string& data) {
+    worker.setSendCallback([&](PlayerId recipient, RoomId, uint64_t, uint32_t message, const std::string& data) {
         if (message != 4004) return;
         BattleStateNotify state; ASSERT_TRUE(state.ParseFromString(data));
         EXPECT_GT(state.tick(), 0);
@@ -68,7 +68,7 @@ TEST(WorkerSimulation, DeathNotificationExpandsOnlyToOwningRoom) {
     worker.pushCommand(attack);
     std::set<PlayerId> recipients;
     std::promise<void> done; auto ready = done.get_future(); bool signaled = false;
-    worker.setSendCallback([&](PlayerId pid, uint32_t message, const std::string& data) {
+    worker.setSendCallback([&](PlayerId pid, RoomId, uint64_t, uint32_t message, const std::string& data) {
         if (message == 4005) {
             PlayerDeathNotify death; EXPECT_TRUE(death.ParseFromString(data));
             EXPECT_EQ(death.player_id(), 2); recipients.insert(pid);
@@ -85,7 +85,7 @@ TEST(WorkerSimulation, RecreatedRoomResetsSequenceTickAndAoi) {
     worker.addRoom(&room, {{1, player(1)}});
     std::promise<void> done; auto ready = done.get_future();
     int phase = 0;
-    worker.setSendCallback([&](PlayerId, uint32_t message, const std::string& data) {
+    worker.setSendCallback([&](PlayerId, RoomId, uint64_t, uint32_t message, const std::string& data) {
         if (message != 4004) return;
         BattleStateNotify state; ASSERT_TRUE(state.ParseFromString(data));
         if (phase == 0) {
@@ -114,7 +114,7 @@ TEST(WorkerSimulation, DisconnectStopsPersistentMovementAndRejectsQueuedInput) {
     Command move{CommandType::MOVE, 1}; move.room_id = 1; move.sequence = 1; move.move_dir_x = 1;
     worker.pushCommand(move);
     std::promise<void> done; auto ready = done.get_future(); bool marked = false, signaled = false;
-    worker.setSendCallback([&](PlayerId recipient, uint32_t message, const std::string& data) {
+    worker.setSendCallback([&](PlayerId recipient, RoomId, uint64_t, uint32_t message, const std::string& data) {
         if (message != 4004) return;
         BattleStateNotify state; ASSERT_TRUE(state.ParseFromString(data));
         if (!marked) {

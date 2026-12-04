@@ -4,6 +4,7 @@
 #include <string>
 #include <memory>
 #include <functional>
+#include <optional>
 #include "session.h"
 
 namespace miniarena {
@@ -25,7 +26,11 @@ struct LoginResult {
 // Returned Session pointers must not escape an owner-thread operation.
 class SessionManager {
 public:
-    SessionManager(MysqlClient* mysql, RedisClient* redis);
+    using PlayerLookup = std::function<std::optional<PlayerRecord>(const std::string&, const std::string&)>;
+    using Now = std::function<Clock::time_point()>;
+    // Optional account-store and clock adapters allow deterministic storage-free tests.
+    SessionManager(MysqlClient* mysql, RedisClient* redis, PlayerLookup lookup = {},
+                   Now now = [] { return Clock::now(); });
 
     // --- Login / Logout ---
     LoginResult login(ConnectionId conn_id, const std::string& username,
@@ -53,6 +58,9 @@ public:
     void markDisconnected(ConnectionId conn_id);
     LoginResult tryReconnect(uint64_t session_id, ConnectionId new_conn_id);
 
+    bool finishReconnect(uint64_t session_id, uint64_t epoch, bool battle_restored);
+    bool acceptsBattleDelivery(PlayerId player, uint64_t room, uint64_t epoch);
+
     // --- Send response helper ---
     void setSendCallback(std::function<void(ConnectionId, uint32_t msg_id,
                            const std::string& payload)> cb) {
@@ -66,6 +74,8 @@ private:
     void saveToRedis(const Session& s);
     void removeFromRedis(uint64_t session_id);
 
+    PlayerLookup lookup_;
+    Now now_;
     MysqlClient* mysql_;
     RedisClient* redis_;
 

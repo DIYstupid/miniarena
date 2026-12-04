@@ -44,11 +44,12 @@ public:
     void dispatchCommand(RoomId room_id, Command cmd);
 
     // P5: Player disconnect from battle
-    void onPlayerDisconnect(PlayerId player_id, RoomId room_id);
-    void sendSnapshot(PlayerId player_id, RoomId room_id);
+    void onPlayerDisconnect(PlayerId player_id, RoomId room_id, uint64_t epoch);
+    void reconnect(PlayerId player, RoomId room, uint64_t epoch,
+                   std::function<void(bool, std::string)> completion);
 
     // Send callback wiring
-    using SendCallback = std::function<void(PlayerId, uint32_t, const std::string&)>;
+    using SendCallback = std::function<void(PlayerId, RoomId, uint64_t, uint32_t, const std::string&)>;
     void setSendCallback(SendCallback cb);
     [[nodiscard]] size_t activeBattles() const noexcept { return room_to_worker_.size(); }
 

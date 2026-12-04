@@ -17,6 +17,7 @@ enum class SessionState {
     IN_BATTLE,       // In battle (P4)
     SETTLEMENT,      // Battle result (P4)
     DISCONNECTED,    // Disconnected, awaiting reconnect (P5)
+    RECONNECTING,    // Awaiting room owner snapshot barrier
 };
 
 struct Session {
@@ -24,6 +25,9 @@ struct Session {
     PlayerId        player_id  = 0;
     ConnectionId    conn_id    = 0;
     SessionState    state      = SessionState::CONNECTED;
+    uint64_t connection_epoch = 1;
+    SessionState resume_state = SessionState::IN_LOBBY;
+    Clock::time_point disconnected_at;
     std::string     username;
     Clock::time_point login_time;
     Clock::time_point last_active;
@@ -31,7 +35,7 @@ struct Session {
     int32_t         match_mode   = 0;  // 0 = not matching
 
     bool isOnline() const {
-        return state != SessionState::DISCONNECTED;
+        return state != SessionState::DISCONNECTED && state != SessionState::RECONNECTING;
     }
 };
 

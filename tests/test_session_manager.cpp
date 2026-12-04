@@ -126,5 +126,7 @@ TEST_F(SessionManagerTest, MarkDisconnectedAndReconnect) {
 
     auto* s2 = mgr_->getByConn(601);
     ASSERT_NE(s2, nullptr);
+    EXPECT_EQ(s2->state, SessionState::RECONNECTING);
+    EXPECT_TRUE(mgr_->finishReconnect(r2.session_id, s2->connection_epoch, false));
     EXPECT_EQ(s2->state, SessionState::IN_LOBBY);
 }
