@@ -21,6 +21,7 @@ struct Command {
     PlayerId    player_id;
     uint64_t    sequence    = 0;
     uint64_t    timestamp_ms = 0;
+    uint64_t    room_id = 0; // Set by server-side routing, never trusted from client.
 
     // Params (union-like via separate fields — only relevant ones filled)
     float       move_dir_x = 0.0f;

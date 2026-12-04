@@ -34,9 +34,12 @@ class TickEngine {
 public:
     static constexpr int64_t kTickIntervalMs = 50;
     static constexpr int32_t kNumSkills      = 3;
+    static constexpr int32_t kAttackCooldownMs = 500;
+    static constexpr float kWorldLimit = 100000.0f;
 
     // Process one tick for a room.
-    // Returns battle state payloads to broadcast.
+    // Timers -> latest movement intent -> one movement step -> queued combat.
+    // Room owner builds recipient-specific wire state after this returns.
     struct TickResult {
         std::vector<std::pair<uint32_t, std::string>> critical_msgs; // msg_id→payload
         std::vector<std::pair<PlayerId, std::string>> state_updates; // per-player state

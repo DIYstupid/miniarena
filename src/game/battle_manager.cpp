@@ -138,6 +138,7 @@ void BattleManager::endBattle(RoomId room_id, RoomManager* rooms,
 void BattleManager::dispatchCommand(RoomId room_id, Command cmd) {
     auto it = room_to_worker_.find(room_id);
     if (it == room_to_worker_.end()) return;
+    cmd.room_id = room_id;
     it->second->pushCommand(std::move(cmd));
 }
 

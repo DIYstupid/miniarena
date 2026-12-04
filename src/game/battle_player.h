@@ -18,6 +18,9 @@ struct BattlePlayer {
     float dir_x = 0.0f;
     float dir_y = 1.0f;
 
+    bool moving = false; // Persistent input intent; only Tick integrates position.
+    int32_t attack_cooldown_ms = 0;
+
     // Stats
     int32_t hp         = 1000;
     int32_t max_hp     = 1000;

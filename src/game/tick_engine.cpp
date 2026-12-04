@@ -32,22 +32,23 @@ bool TickEngine::isDuplicate(PlayerId pid, uint64_t seq) {
 void TickEngine::processMove(BattlePlayer& p, float dir_x, float dir_y,
                               float dt_sec) {
     // Normalize direction
-    float len = std::sqrt(dir_x * dir_x + dir_y * dir_y);
+    double len = std::hypot(static_cast<double>(dir_x), static_cast<double>(dir_y));
     if (len < 0.0001f) return;
 
     float ndx = dir_x / len;
     float ndy = dir_y / len;
 
     float dist = p.move_speed * dt_sec;
-    p.pos_x += ndx * dist;
-    p.pos_y += ndy * dist;
+    p.pos_x = std::clamp(p.pos_x + ndx * dist, -kWorldLimit, kWorldLimit);
+    p.pos_y = std::clamp(p.pos_y + ndy * dist, -kWorldLimit, kWorldLimit);
     p.dir_x = ndx;
     p.dir_y = ndy;
 }
 
 void TickEngine::processAttack(BattlePlayer& attacker, BattlePlayer& target,
                                 Broadcaster* bc) {
-    if (!attacker.alive || !target.alive) return;
+    if (!attacker.alive || !target.alive || attacker.id == target.id ||
+        attacker.attack_cooldown_ms > 0) return;
 
     // Range check (simple: arbitrary 60px)
     float dx = target.pos_x - attacker.pos_x;
@@ -59,6 +60,7 @@ void TickEngine::processAttack(BattlePlayer& attacker, BattlePlayer& target,
         return;
     }
 
+    attacker.attack_cooldown_ms = kAttackCooldownMs;
     int32_t dmg = calcDamage(attacker.atk, target.def);
     target.hp -= dmg;
     target.damage_taken += dmg;
@@ -96,7 +98,11 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
         return;  // on cooldown
     }
 
-    // Set cooldown
+    if (!target || !target->alive || target->id == caster.id) return;
+    if (std::hypot(target->pos_x - caster.pos_x, target->pos_y - caster.pos_y) > skill.range)
+        return;
+
+    // Set cooldown only for a valid, in-range cast.
     caster.cooldowns[cmd.skill_id] = skill.cooldown_ms;
 
     if (skill.aoe) {
@@ -113,6 +119,13 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
                 target->alive = false;
                 target->deaths++;
                 caster.kills++;
+                if (bc) {
+                    miniarena::PlayerDeathNotify notify;
+                    notify.set_player_id(target->id);
+                    notify.set_killer_id(caster.id);
+                    notify.set_death_count(target->deaths);
+                    bc->broadcastToRoom(4005, notify.SerializeAsString());
+                }
             }
         }
     } else {
@@ -151,6 +164,7 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
 void TickEngine::updateCooldowns(
     std::unordered_map<PlayerId, BattlePlayer>& players, int32_t dt_ms) {
     for (auto& [pid, p] : players) {
+        p.attack_cooldown_ms = std::max(0, p.attack_cooldown_ms - dt_ms);
         for (auto it = p.cooldowns.begin(); it != p.cooldowns.end(); ) {
             it->second -= dt_ms;
             if (it->second <= 0) {
@@ -171,70 +185,56 @@ TickEngine::TickResult TickEngine::processTick(
     TickResult result;
     float dt_sec = kTickIntervalMs / 1000.0f;
 
-    // 1. Process commands (with sequence dedup)
-    for (auto& cmd : cmds) {
+    // Fixed phases: advance timers, accept input, integrate once, resolve combat.
+    updateCooldowns(players, kTickIntervalMs);
+    std::vector<Command> actions;
+    for (const auto& cmd : cmds) {
         auto pit = players.find(cmd.player_id);
         if (pit == players.end() || !pit->second.alive) continue;
+        if (cmd.type == CommandType::MOVE &&
+            (!std::isfinite(cmd.move_dir_x) || !std::isfinite(cmd.move_dir_y))) continue;
+        if (cmd.type == CommandType::SKILL &&
+            (!std::isfinite(cmd.skill_target_x) || !std::isfinite(cmd.skill_target_y))) continue;
         if (isDuplicate(cmd.player_id, cmd.sequence)) continue;
-
         auto& p = pit->second;
-
         switch (cmd.type) {
-        case CommandType::MOVE:
-            processMove(p, cmd.move_dir_x, cmd.move_dir_y, dt_sec);
+        case CommandType::MOVE: {
+            double length = std::hypot(static_cast<double>(cmd.move_dir_x),
+                                       static_cast<double>(cmd.move_dir_y));
+            p.moving = length >= 0.0001;
+            p.dir_x = p.moving ? cmd.move_dir_x / length : 0;
+            p.dir_y = p.moving ? cmd.move_dir_y / length : 0;
             break;
+        }
         case CommandType::STOP_MOVE:
-            p.dir_x = 0;
-            p.dir_y = 0;
+            p.moving = false;
+            p.dir_x = p.dir_y = 0;
             break;
-        case CommandType::ATTACK: {
-            auto tit = players.find(cmd.target_id);
-            if (tit != players.end()) {
-                processAttack(p, tit->second, bc);
-            }
-            break;
-        }
-        case CommandType::SKILL: {
-            auto tit = players.find(cmd.target_id);
-            processSkill(p, tit != players.end() ? &tit->second : nullptr, cmd, bc);
-            break;
-        }
         case CommandType::LEAVE:
             p.alive = false;
+            p.moving = false;
+            break;
+        case CommandType::ATTACK:
+        case CommandType::SKILL:
+            actions.push_back(cmd);
             break;
         }
     }
-
-    // 2. Update cooldowns
-    updateCooldowns(players, kTickIntervalMs);
-
-    // 3. Build state notifications (AOI-aware + overridable)
+    for (auto& [pid, p] : players)
+        if (p.alive && p.moving) processMove(p, p.dir_x, p.dir_y, dt_sec);
+    for (const auto& cmd : actions) {
+        auto& p = players.at(cmd.player_id);
+        auto target = players.find(cmd.target_id);
+        if (cmd.type == CommandType::ATTACK) {
+            if (target != players.end()) processAttack(p, target->second, bc);
+        } else {
+            processSkill(p, target != players.end() ? &target->second : nullptr, cmd, bc);
+        }
+    }
+    // Wire state is assembled once per recipient by the room owner.
     for (auto& [pid, p] : players) {
-        // Queue position update as override message
-        if (bc) {
-            miniarena::BattleStateNotify state;
-            state.set_room_id(0);  // set by broadcaster
-            state.set_tick(0);
-
-            auto* ps = state.add_players();
-            ps->set_player_id(p.id);
-            ps->set_position_x(p.pos_x);
-            ps->set_position_y(p.pos_y);
-            ps->set_direction_x(p.dir_x);
-            ps->set_direction_y(p.dir_y);
-            ps->set_hp(p.hp);
-            ps->set_max_hp(p.max_hp);
-            ps->set_alive(p.alive);
-
-            std::string data;
-            state.SerializeToString(&data);
-            bc->queueOverride(pid, 4004, data);
-        }
-
-        // AOI update
-        if (aoi) {
-            aoi->update(pid, p.pos_x, p.pos_y);
-        }
+        if (!p.alive) p.moving = false;
+        if (aoi) aoi->update(pid, p.pos_x, p.pos_y);
     }
 
     return result;

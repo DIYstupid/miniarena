@@ -7,7 +7,8 @@ Updated: 2026-12-04 (Asia/Hong_Kong)
 - Linux: `/home/gary/projects/miniarena`, Ubuntu 24.04 / WSL2.
 - Branch: `improve/server-baseline`, starting at `e178e5b`.
 - The Windows checkout at `D:\code\forwork\miniarena` is unchanged.
-- Stages 1 and 2 are recorded in a local milestone commit; no remote push has been made.
+- Stages are completed with local Git milestone commits and numbered commit-body
+  details. No remote push has been made. Stage 3 is commit `7334ec0`.
 
 ## Final product target (agreed 2026-12-04)
 
@@ -187,15 +188,73 @@ cmake --build build/tsan --target test_connection test_event_loop test_thread_li
 TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(Connection|EventLoop|ThreadLifecycle)$' --output-on-failure
 ```
 
+## Stage 4: authoritative fixed-step simulation and room-local AOI
+
+Completed (2026-12-04, local milestone commit):
+
+- MOVE now updates persistent direction intent; each live moving player integrates
+  exactly once per 50 ms simulation step. The latest accepted direction wins.
+  A zero direction or STOP_MOVE stops movement. No new input is needed to keep
+  moving. Clients must send zero direction on key release; this changes semantics
+  from the old per-message displacement while keeping the existing wire schema.
+- Phases are cooldown advancement, input acceptance, movement, then combat.
+  Sequence dedup remains per player but its lifetime is now room-local. Invalid
+  non-finite move/skill coordinates are rejected before consuming a sequence.
+  Direction normalization uses double precision; positions clamp to +/-100000
+  world units so long-running movement stays within safe AOI cell coordinates.
+- Normal attacks have a 500 ms server cooldown and cannot target self. Skills
+  require a live non-self target in range before consuming cooldown. The existing
+  AoE skill still affects only its primary target; full AoE/PvE combat is later work.
+- Command room identity is assigned by BattleManager from authenticated session
+  routing. Workers group commands by room once; each room owns its TickEngine,
+  dedup state, AOI grid and increasing Tick counter. Destroy/recreate resets these.
+- Exactly one full visible-state message is generated per connected recipient
+  per room Tick, containing the recipient and players in its nine-cell AOI.
+  Clients must replace their visible set with each message; no AOI enter/leave
+  delta protocol is implemented. Room snapshots contain the actual current Tick.
+- Removed duplicate TickEngine state overrides with room_id/tick zero. Critical
+  death broadcasts expand to actual players in the owning room, never player 0.
+  Outbound callbacks run after releasing the room-state lock, permitting snapshot
+  access without deadlock.
+- Disconnect clears movement intent and suppresses subsequent commands/output for
+  that player; the existing 30-second death grace period remains. Reconnect must
+  explicitly restore this state in a later stage; it is not implemented here.
+
+Validation:
+
+- Full Debug build and 15 local CTest entries pass.
+- Eight added TickEngine regression cases cover 1-vs-100 inputs per Tick over 20
+  Ticks (both move 200 units), persistent intent, stop/latest intent, finite input
+  and safe normalization, attack spam/cooldown, target/range validation, world
+  boundaries, removed duplicate state, and invalid skill coordinates.
+- Four WorkerSimulation cases cover two rooms sharing one worker with nearby and
+  distant players, wrong-room input, one message per player per Tick, callback
+  snapshot access, death recipients, room recreation and disconnect input gating.
+- TickEngine, WorkerSimulation and ThreadLifecycle pass ASan and TSan, with the
+  existing process-local setarch workaround for TSan.
+- This is fixed simulation dt, not a real-time scheduling guarantee under overload.
+  Worker scheduling does not catch up missed wall-clock Ticks. Command admission
+  limits, reconnect epochs, complete modes/AI and durable settlement remain open.
+  Database and end-to-end gameplay tests and performance claims remain unverified.
+
+Reproduce focused checks:
+
+```bash
+cmake --build build/asan --target test_tick_engine test_logic_worker test_thread_lifecycle -j 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir build/asan -R '^(TickEngine|WorkerSimulation|ThreadLifecycle)$' --output-on-failure
+cmake --build build/tsan --target test_tick_engine test_logic_worker test_thread_lifecycle -j 4
+TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(TickEngine|WorkerSimulation|ThreadLifecycle)$' --output-on-failure
+```
+
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
    Validate the full server path with isolated databases during end-to-end setup.
 2. ET read/write and network output limits are implemented in Stage 3. Follow up
    with lobby/command/accept admission policies before claiming end-to-end bounds.
-3. Make simulation authoritative: one movement integration per player per Tick,
-   valid finite inputs, room-local AOI and increasing Tick IDs. Verify isolation
-   and invariance to input rate.
+3. Stage 4 implements fixed-step movement, finite inputs, room-local AOI and Tick
+   IDs with isolation/input-rate regression tests. Add bounded command admission
+   and measure scheduling behavior under load later.
 4. Separate connection state from game state; implement connection epochs,
    reconnect snapshots and real, idempotent battle settlement. Provision isolated
    storage and run full login/match/ready/battle/reconnect/settlement tests.

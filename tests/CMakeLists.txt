@@ -183,3 +183,8 @@ add_executable(test_thread_lifecycle test_thread_lifecycle.cpp)
 target_link_libraries(test_thread_lifecycle PRIVATE miniarena_game gtest_main)
 add_test(NAME ThreadLifecycle COMMAND test_thread_lifecycle)
 set_tests_properties(ThreadLifecycle PROPERTIES LABELS "local;concurrency" TIMEOUT 20)
+
+add_executable(test_logic_worker test_logic_worker.cpp)
+target_link_libraries(test_logic_worker PRIVATE miniarena_game gtest_main)
+add_test(NAME WorkerSimulation COMMAND test_logic_worker)
+set_tests_properties(WorkerSimulation PROPERTIES LABELS "local;concurrency" TIMEOUT 20)

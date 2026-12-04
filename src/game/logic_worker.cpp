@@ -120,6 +120,10 @@ void LogicWorker::drainPendingOps() {
             break;
         case RoomOp::MarkDisconnected:
             if (auto it = rooms_.find(op.room_id); it != rooms_.end()) {
+                if (auto player = it->second.players.find(op.player_id); player != it->second.players.end()) {
+                    player->second.moving = false;
+                    player->second.dir_x = player->second.dir_y = 0;
+                }
                 it->second.disconnected[op.player_id] =
                     std::chrono::steady_clock::now();
             }
@@ -135,63 +139,68 @@ void LogicWorker::pushCommand(Command cmd) {
 }
 
 void LogicWorker::setSendCallback(SendCallback cb) {
-    bc_.setSendCallback(std::move(cb));
+    send_cb_ = std::move(cb);
 }
 
 void LogicWorker::tick() {
-    auto cmds = cmd_queue_.drain();
-
-    std::unique_lock<std::shared_mutex> lock(rooms_mtx_);
-
-    for (auto& [room_id, rs] : rooms_) {
-        auto result = tick_engine_.processTick(rs.players, cmds, &bc_, &aoi_);
-
-        miniarena::BattleStateNotify state;
-        state.set_room_id(room_id);
-        state.set_tick(0);
-
-        for (auto& [pid, bp] : rs.players) {
-            auto* ps = state.add_players();
-            ps->set_player_id(bp.id);
-            ps->set_position_x(bp.pos_x);
-            ps->set_position_y(bp.pos_y);
-            ps->set_direction_x(bp.dir_x);
-            ps->set_direction_y(bp.dir_y);
-            ps->set_hp(bp.hp);
-            ps->set_max_hp(bp.max_hp);
-            ps->set_alive(bp.alive);
-        }
-
-        lock.unlock();
-
-        std::string data;
-        state.SerializeToString(&data);
-
-        // Broadcast to each player's AOI neighbors
-        for (auto& [pid, bp] : rs.players) {
-            auto nearby = aoi_.getNearby(pid);
-            bc_.broadcastToAoi(nearby, 4004, data);
-        }
-        bc_.flushOverrides();
-
-        lock.lock();
-        // Check disconnected timeout (30s)
-        auto now = std::chrono::steady_clock::now();
-        for (auto it2 = rs.disconnected.begin(); it2 != rs.disconnected.end(); ) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
-                now - it2->second).count();
-            if (elapsed > 30) {
-                auto pit = rs.players.find(it2->first);
-                if (pit != rs.players.end()) {
-                    pit->second.alive = false;
-                    pit->second.hp = 0;
+    // Route once, rather than scanning every worker command in every room.
+    std::unordered_map<RoomId, std::vector<Command>> by_room;
+    for (auto& cmd : cmd_queue_.drain()) by_room[cmd.room_id].push_back(std::move(cmd));
+    struct Outbound { PlayerId recipient; uint32_t message; std::string payload; };
+    std::vector<Outbound> outbound;
+    {
+        std::unique_lock<std::shared_mutex> lock(rooms_mtx_);
+        for (auto& [room_id, rs] : rooms_) {
+            auto now = std::chrono::steady_clock::now();
+            for (auto it = rs.disconnected.begin(); it != rs.disconnected.end(); ++it) {
+                if (now - it->second > std::chrono::seconds(30)) {
+                    if (auto p = rs.players.find(it->first); p != rs.players.end()) {
+                        p->second.alive = false;
+                        p->second.hp = 0;
+                    }
                 }
-                it2 = rs.disconnected.erase(it2);
-            } else {
-                ++it2;
+            }
+            auto& cmds = by_room[room_id];
+            std::erase_if(cmds, [&](const Command& cmd) {
+                return rs.disconnected.contains(cmd.player_id);
+            });
+            // Expand legacy broadcaster room sentinel here, while the owning
+            // room is known. No recipient 0 escapes to the session layer.
+            Broadcaster room_bc;
+            room_bc.setSendCallback([&](PlayerId recipient, uint32_t message, const std::string& data) {
+                if (recipient == 0) {
+                    for (const auto& [pid, player] : rs.players)
+                        if (!rs.disconnected.contains(pid)) outbound.push_back({pid, message, data});
+                } else if (rs.players.contains(recipient) && !rs.disconnected.contains(recipient)) {
+                    outbound.push_back({recipient, message, data});
+                }
+            });
+            rs.engine.processTick(rs.players, std::move(cmds), &room_bc, &rs.aoi);
+            ++rs.tick;
+            for (const auto& [recipient, player] : rs.players) {
+                if (rs.disconnected.contains(recipient)) continue;
+                miniarena::BattleStateNotify state;
+                state.set_room_id(room_id);
+                state.set_tick(rs.tick);
+                for (auto pid : rs.aoi.getNearby(recipient)) {
+                    const auto& bp = rs.players.at(pid);
+                    auto* ps = state.add_players();
+                    ps->set_player_id(bp.id);
+                    ps->set_position_x(bp.pos_x);
+                    ps->set_position_y(bp.pos_y);
+                    ps->set_direction_x(bp.dir_x);
+                    ps->set_direction_y(bp.dir_y);
+                    ps->set_hp(bp.hp);
+                    ps->set_max_hp(bp.max_hp);
+                    ps->set_alive(bp.alive);
+                }
+                outbound.push_back({recipient, 4004, state.SerializeAsString()});
             }
         }
     }
+    // Snapshot readers and callbacks may now safely acquire rooms_mtx_.
+    if (send_cb_) for (const auto& msg : outbound)
+        send_cb_(msg.recipient, msg.message, msg.payload);
 }
 
 std::string LogicWorker::getSnapshot(RoomId room_id) const {
@@ -202,6 +211,7 @@ std::string LogicWorker::getSnapshot(RoomId room_id) const {
 
     auto it = rooms_.find(room_id);
     if (it == rooms_.end()) return {};
+    snap.set_current_tick(it->second.tick);
 
     for (auto& [pid, bp] : it->second.players) {
         auto* ps = snap.add_players();

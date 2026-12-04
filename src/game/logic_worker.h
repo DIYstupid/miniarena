@@ -81,10 +81,11 @@ private:
     mutable std::shared_mutex rooms_mtx_;
 
     CommandQueue cmd_queue_;
-    TickEngine tick_engine_;
-    AoiGrid aoi_;
-    Broadcaster bc_;
+    SendCallback send_cb_;
     struct RoomState {
+        TickEngine engine;
+        AoiGrid aoi;
+        uint64_t tick = 0;
         std::unordered_map<PlayerId, BattlePlayer> players;
         std::unordered_map<PlayerId, std::chrono::steady_clock::time_point> disconnected;
     };
