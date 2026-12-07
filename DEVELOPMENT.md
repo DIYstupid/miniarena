@@ -28,9 +28,66 @@ PvE and team PvP. These are target capabilities, not claims of completed gamepla
   and the old default match size; these targets are not wired into matchmaking yet.
 - Browser Canvas client with a WebSocket-to-TCP gateway for interactive demos;
   direct TCP Go bots for automation. C++ remains the gameplay authority.
+- Reproducible load/stress/soak tests are part of final delivery for both multiplayer
+  modes, including overload recovery and a measured capacity report (see below).
 - Acceptance: run each multiplayer mode end to end, prove room isolation and
   input-rate-independent movement, restore a reconnecting player's snapshot,
   persist one settlement per match, and publish reproducible load/fault results.
+
+## Final acceptance: load, stress and recovery testing (added 2026-12-07)
+
+Pressure testing is a required deliverable of the final PvP/PvE project, not an
+optional benchmark. This section is a plan; no capacity or performance result is
+claimed until the corresponding workload is run and its raw evidence is saved.
+
+Workloads:
+
+- Separate idle connections/login bursts from active combat. Ramp concurrent PvP
+  rooms and PvE rooms independently, then run a mixed workload. Report actual active
+  players, input rates and PvE enemy/AI counts, not only connected sockets.
+- Exercise movement, attacks, skills, AOI-dense fights, room creation/destruction,
+  reconnect storms and simultaneous match settlement. Test direct TCP bots first;
+  measure the browser gateway path separately once implemented.
+- Inject slow readers, abrupt disconnects, malformed/over-rate inputs, database
+  latency/unavailability and settlement retries. Drive the server beyond its
+  sustainable capacity, then reduce load and measure recovery.
+- Use configurable Go bots and repeatable scenarios/seeds. Plan at least a
+  30-minute steady-load run and a 2-hour soak near the measured sustainable load,
+  with warm-up excluded and cooldown/recovery observed. Repeat key runs three times.
+
+Measurements and correctness checks:
+
+- Offered vs achieved connections, commands and completed matches per second;
+  success, rejection, disconnect and timeout counts must all be visible.
+- Tick computation P50/P95/P99/max, scheduling delay, missed 50 ms deadlines and
+  simulated-time drift. A fast Tick computation alone does not prove 20 Hz delivery.
+- Client-observed command-to-state latency, reconnect-to-snapshot latency and
+  settlement persistence latency (P50/P95/P99). Define timing endpoints and sample
+  policy explicitly; timeouts and rejected work must not disappear from the report.
+- CPU, RSS, socket count, network bandwidth, lobby/command/output queue lengths,
+  pending settlements and database latency. Record generator utilization so a bot
+  bottleneck is not mistaken for server capacity.
+- Assert no cross-room state leakage, input-rate speedup, stale-epoch control or
+  duplicate settlement/win counts. Check that completed rooms/connections are
+  reclaimed and queues/memory return toward baseline after load is removed.
+
+Deliverables and acceptance:
+
+- Check in scenario configurations, launch/collection scripts and a report with
+  hardware, OS/WSL or cloud configuration, network topology, dependency versions,
+  Git revision, Release build flags, durations and raw-data locations.
+- Establish explicit latency/error/queue budgets on the target host before the
+  capacity sweep. Report the highest repeatably sustainable active workload within
+  those budgets, the first saturation point and recovery behavior; do not choose
+  budgets retrospectively to make a result pass or promise an unmeasured CCU figure.
+- At supported load, no correctness violations or unexplained process crashes;
+  steady-load queues must not grow continuously. Above capacity, demonstrate the
+  documented rejection/disconnection policy and bounded resource behavior.
+- Compare a baseline and one evidence-driven optimization under the same workload,
+  including any latency/CPU/bandwidth tradeoffs. WSL development measurements and
+  Tencent Cloud deployment measurements must be labeled separately.
+- Full acceptance remains pending until the scripts, measurements, correctness
+  checks and recovery evidence exist. Unit/sanitizer tests do not replace this work.
 
 ## Stage 1: build baseline and room transitions
 
@@ -497,7 +554,8 @@ Boundaries:
 6. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway
    translates protocols only; gameplay authority stays in C++. Keep the existing
    Go bots on direct TCP for load tests.
-7. Publish reproducible load profiles and fault scenarios, recording hardware,
-   revision, build mode, input frequency, active rooms and measurement boundaries.
+7. Complete the mandatory load/stress/soak and fault-recovery acceptance above.
+   Deliver bot scenarios, collection scripts, raw evidence, a capacity report and
+   a controlled before/after optimization comparison.
 
 No browser client, gateway or performance optimization has been implemented yet.

@@ -13,7 +13,7 @@
 已补充固定步长模拟、房间 AOI 隔离、连接版本与重连快照，以及真实结果的
 MySQL 事务幂等结算。当前验证为 **18 项本地 CTest、6 个隔离 MySQL 用例**，
 相关 PvP/结算/重连套件通过 ASan 和 TSan。完整 TCP/Redis 玩法演示与本分支
-性能压测尚未完成；各阶段的实现边界和复现命令见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+性能压测尚未完成。**可复现的压力测试、过载恢复验证和容量报告已列为最终必交内容**；各阶段的实现边界和复现命令见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ---
 
