@@ -47,7 +47,7 @@ public:
     void delOnline(uint64_t player_id);
 
     // --- Match queue ---
-    void pushMatchQueue(int mode, uint64_t player_id);
+    bool pushMatchQueue(int mode, uint64_t player_id);
     std::optional<uint64_t> popMatchQueue(int mode, int timeout_sec = 0);
     int matchQueueSize(int mode);
 

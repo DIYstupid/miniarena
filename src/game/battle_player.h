@@ -30,6 +30,9 @@ struct BattlePlayer {
     float   move_speed = 200.0f;  // pixels/sec
 
     bool alive = true;
+    int32_t team_id = 0; // 0 is neutral/legacy sandbox.
+    float spawn_x = 0, spawn_y = 0;
+    uint32_t respawn_ticks = 0;
 
     // Skill cooldowns: skill_id → remaining cooldown (ms)
     std::unordered_map<int32_t, int32_t> cooldowns;

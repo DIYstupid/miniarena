@@ -72,11 +72,13 @@ void LogicWorker::stop() {
 void LogicWorker::addRoom(Room* room,
                            std::unordered_map<PlayerId, BattlePlayer> init_players,
                            std::string match_id, uint64_t max_ticks) {
+    if (room->mode() == ModeId::TeamPvp && init_players.size() != 4)
+        throw std::invalid_argument("Team PvP requires four players");
     auto data = std::make_shared<std::unordered_map<PlayerId, BattlePlayer>>(
         std::move(init_players));
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_ops_.push({RoomOp::AddRoom, room->id(), 0, data, 1, {}, std::move(match_id), max_ticks});
+        pending_ops_.push({RoomOp::AddRoom, room->id(), 0, data, 1, {}, std::move(match_id), max_ticks, room->mode()});
     }
     pending_cv_.notify_one();
 }
@@ -109,6 +111,7 @@ BattleResult LogicWorker::freeze(RoomId id, RoomState& rs) {
             rank = static_cast<int>(i + 1);
         p.rank = rank;
     }
+    if (rs.mode) rs.mode->decorate(result, rs.players);
     return result;
 }
 
@@ -153,6 +156,9 @@ void LogicWorker::drainPendingOps() {
             rs.players = std::move(*players);
             rs.match_id = std::move(op.match_id);
             rs.max_ticks = op.max_ticks;
+            rs.mode_id = op.mode;
+            rs.mode = makeGameMode(op.mode);
+            if (rs.mode) rs.mode->initialize(rs.players);
             rooms_[op.room_id] = std::move(rs);
             spdlog::info("LogicWorker {}: room {} added ({} players)",
                          id_, op.room_id, rooms_[op.room_id].players.size());
@@ -260,13 +266,24 @@ void LogicWorker::tick() {
                     outbound.push_back({recipient, room_id, rs.players.at(recipient).connection_epoch, message, data});
                 }
             });
+            if (rs.mode) {
+                std::unordered_set<PlayerId> disconnected;
+                for (const auto& [pid, since] : rs.disconnected) disconnected.insert(pid);
+                rs.mode->beforeTick(rs.players, disconnected);
+            }
             rs.engine.processTick(rs.players, std::move(cmds), &room_bc, &rs.aoi);
             ++rs.tick;
+            const bool mode_finished = rs.mode ? rs.mode->afterTick(rs.players, rs.tick, rs.max_ticks) :
+                                                rs.max_ticks > 0 && rs.tick >= rs.max_ticks;
+            const auto mode_state = rs.mode ? rs.mode->state() : ModeState{};
             for (const auto& [recipient, player] : rs.players) {
                 if (rs.disconnected.contains(recipient)) continue;
                 miniarena::BattleStateNotify state;
                 state.set_room_id(room_id);
                 state.set_tick(rs.tick);
+                state.set_mode(static_cast<int>(rs.mode_id));
+                state.set_team1_score(mode_state.team1_score); state.set_team2_score(mode_state.team2_score);
+                state.set_remaining_ticks(rs.tick < rs.max_ticks ? rs.max_ticks - rs.tick : 0);
                 for (auto pid : rs.aoi.getNearby(recipient)) {
                     const auto& bp = rs.players.at(pid);
                     auto* ps = state.add_players();
@@ -278,10 +295,11 @@ void LogicWorker::tick() {
                     ps->set_hp(bp.hp);
                     ps->set_max_hp(bp.max_hp);
                     ps->set_alive(bp.alive);
+                    ps->set_team_id(bp.team_id); ps->set_respawn_ticks(bp.respawn_ticks);
                 }
                 outbound.push_back({recipient, room_id, player.connection_epoch, 4004, state.SerializeAsString()});
             }
-            if (rs.max_ticks > 0 && rs.tick >= rs.max_ticks)
+            if (mode_finished)
                 finished.push_back(freeze(room_id, rs));
         }
     }
@@ -300,6 +318,11 @@ std::string LogicWorker::getSnapshot(RoomId room_id) const {
     auto it = rooms_.find(room_id);
     if (it == rooms_.end()) return {};
     snap.set_current_tick(it->second.tick);
+    const auto& rs = it->second;
+    const auto mode_state = rs.mode ? rs.mode->state() : ModeState{};
+    snap.set_mode(static_cast<int>(rs.mode_id));
+    snap.set_team1_score(mode_state.team1_score); snap.set_team2_score(mode_state.team2_score);
+    snap.set_remaining_ticks(rs.tick < rs.max_ticks ? rs.max_ticks - rs.tick : 0);
 
     for (auto& [pid, bp] : it->second.players) {
         auto* ps = snap.add_players();
@@ -311,6 +334,7 @@ std::string LogicWorker::getSnapshot(RoomId room_id) const {
         ps->set_hp(bp.hp);
         ps->set_max_hp(bp.max_hp);
         ps->set_alive(bp.alive);
+        ps->set_team_id(bp.team_id); ps->set_respawn_ticks(bp.respawn_ticks);
     }
 
     std::string data;

@@ -2,6 +2,9 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
+#include <unordered_map>
+#include <vector>
 #include "player.h"
 #include "room.h"
 
@@ -14,10 +17,15 @@ class RedisClient;
 // Simple matchmaker: players join a queue, when enough gather,
 // a room is created and all matched players are notified.
 // Called only on the lobby thread, including periodic matching.
+struct MatchQueueBackend {
+    std::function<bool(int, PlayerId)> push;
+    std::function<std::optional<PlayerId>(int)> pop;
+    std::function<int(int)> size;
+};
 class MatchManager {
 public:
     MatchManager(RoomManager* rooms, SessionManager* sessions,
-                 RedisClient* redis, int default_room_size = 10);
+                 RedisClient* redis, int default_room_size = 10, MatchQueueBackend backend = {});
 
     // Join/leave the match queue for a given mode.
     // Returns 0 on success, or error code.
@@ -25,7 +33,7 @@ public:
     int leaveQueue(PlayerId player_id);
 
     // Called periodically to check if a match can be formed.
-    // Returns the room_id if a match was created, 0 otherwise.
+    // Returns the first room_id created, 0 otherwise. Mode 1 always needs four distinct players.
     RoomId tryMatch(int mode);
 
     // Set callback for notifying players via their connections.
@@ -39,6 +47,8 @@ private:
     RedisClient* redis_;
     int room_size_;
     NotifyCallback notify_cb_;
+    MatchQueueBackend queue_;
+    std::unordered_map<int, std::vector<PlayerId>> waiting_;
 };
 
 }  // namespace miniarena

@@ -36,6 +36,7 @@ struct PendingOp {
     std::function<void(bool, std::string)> completion;
     std::string match_id;
     uint64_t max_ticks = 1200;
+    ModeId mode = ModeId::Sandbox;
 };
 
 // A single logic thread that owns a set of rooms.
@@ -100,6 +101,8 @@ private:
         std::string match_id;
         uint64_t max_ticks = 1200;
         bool finished = false;
+        ModeId mode_id = ModeId::Sandbox;
+        std::unique_ptr<GameMode> mode;
         std::unordered_map<PlayerId, BattlePlayer> players;
         std::unordered_map<PlayerId, std::chrono::steady_clock::time_point> disconnected;
     };

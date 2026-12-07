@@ -34,6 +34,7 @@ void GameServer::start() {
         initNetwork();
         lobby_.start(std::chrono::milliseconds(config_.match_interval_ms), [this] {
             matcher_->tryMatch(0);
+            matcher_->tryMatch(1);
             sessions_->cleanupExpired();
             battle_mgr_->retrySettlements();
         });
@@ -118,6 +119,9 @@ void GameServer::initBusiness() {
         [this](const BattleResult& result) {
             BattleEndNotify end;
             end.set_room_id(result.room_id);
+            end.set_match_id(result.match_id); end.set_mode(result.mode);
+            end.set_winner_team(result.winner_team); end.set_team1_score(result.team1_score);
+            end.set_team2_score(result.team2_score); end.set_finish_reason(result.finish_reason);
             end.set_duration_sec(static_cast<int32_t>((result.ticks * TickEngine::kTickIntervalMs) / 1000));
             for (const auto& p : result.players) {
                 auto* s = sessions_->getByPlayer(p.player_id);
@@ -127,6 +131,7 @@ void GameServer::initBusiness() {
                 settled.set_kills(p.kills); settled.set_deaths(p.deaths);
                 settled.set_damage_dealt(p.damage_dealt); settled.set_damage_taken(p.damage_taken);
                 settled.set_rank(p.rank);
+                settled.set_match_id(result.match_id); settled.set_team_id(p.team_id); settled.set_won(p.won);
                 if (s->isOnline()) {
                     sendResponse(s->conn_id, 6001, end.SerializeAsString());
                     sendResponse(s->conn_id, 6002, settled.SerializeAsString());
@@ -315,6 +320,7 @@ void GameServer::registerHandlers() {
             miniarena::BattleStartNotify notify;
             notify.set_room_id(room->id());
             notify.set_countdown_ms(0);
+            notify.set_mode(static_cast<int>(room->mode()));
             std::string data;
             notify.SerializeToString(&data);
 

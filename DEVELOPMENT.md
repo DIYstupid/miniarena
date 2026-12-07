@@ -1,6 +1,6 @@
 # MiniArena implementation status
 
-Updated: 2026-12-04 (Asia/Hong_Kong)
+Updated: 2026-12-07 (Asia/Hong_Kong)
 
 ## Active workspace
 
@@ -8,7 +8,8 @@ Updated: 2026-12-04 (Asia/Hong_Kong)
 - Branch: `improve/server-baseline`, starting at `e178e5b`.
 - The Windows checkout at `D:\code\forwork\miniarena` is unchanged.
 - Stages are completed with local Git milestone commits and numbered commit-body
-  details. No remote push has been made. Stage 3 is commit `7334ec0`.
+  details. Stage 3 is commit `7334ec0`. Remote publication of this branch was
+  requested with Stage 7; the actual push result is reported separately.
 
 ## Final product target (agreed 2026-12-04)
 
@@ -398,6 +399,86 @@ Boundaries:
 - The new SQL tests use a real isolated database, but full TCP login/matching/battle/
   reconnect/settlement with Redis and the browser demo remains unverified.
 
+## Stage 7: GameMode and 2v2 team PvP
+
+Completed (2026-12-07, local milestone commit):
+
+- Introduced a room-owned GameMode interface for initialization, pre/post Tick
+  rules, scoreboard and result decoration. TeamPvpMode implements the first mode;
+  movement/damage, AOI, networking, reconnect and transactional settlement remain
+  shared. The future PvE entity/AI model is not implemented yet.
+- MatchStartRequest.mode=1 selects 2v2 PvP and always requires four distinct eligible
+  players. Mode 0 preserves the legacy sandbox and its configured room size, so
+  existing Go bots are not silently switched to a different ruleset. Other modes
+  are rejected. The lobby polls both supported queues.
+- Players are sorted by ID and assigned alternately to teams 1/2, two per team,
+  with symmetric fixed spawn positions. This is deterministic assignment, not
+  rating-based balancing or party matchmaking. Attacks and all existing skills
+  reject friendly targets before applying damage or consuming cooldown.
+- Death starts a 60-Tick (3 simulated seconds) respawn countdown. Respawn restores
+  HP and spawn position, clears movement/cooldowns and preserves accumulated combat
+  statistics. Disconnected dead players do not count down or respawn until restored.
+- Team score is the sum of credited kills. At a Tick boundary, a team reaching 10
+  kills or the configured time limit ends the match; higher score wins and equal
+  scores draw, including simultaneous equal scores at the threshold. Default time
+  limit remains 1200 Ticks (60 simulated seconds). Administrative early finish is
+  explicitly an abort with no winning team. No disconnect-forfeit rule is included.
+- Winner-team members receive won=true/rank=1, losing members rank=2; draws/aborts
+  credit no wins and share rank 1. Mode, teams, scores, finish reason and match ID
+  are carried into settlement. Existing protobuf tags stay unchanged; new fields
+  are appended for teams, respawn timers, scoreboard and remaining Ticks in state/
+  snapshot messages, plus mode/outcome metadata in start/end/settlement messages.
+- MySQL stores mode/team metadata in two additive InnoDB tables, without rewriting
+  the previous tables. Player wins increment with total_games inside the same
+  idempotent transaction. Original sandbox canonical payload encoding is preserved
+  so pre-mode results can still be recognized on replay; PvP uses a v2 suffix.
+- Matchmaking now holds incomplete eligible batches, filters duplicates/cancelled/
+  disconnected entries and creates rooms only when a full valid roster exists.
+  Queue polling uses a 256-entry snapshot budget and nonblocking Redis RPOP;
+  failed enqueue does not transition the session into MATCHING. tryMatch returns
+  the first created room ID rather than an accidental count of formed rooms.
+
+Validation:
+
+- Full Debug build succeeds and all 18 local CTest entries pass.
+- Eleven TeamPvp cases cover team/spawn assignment, four-player enforcement,
+  friendly attack/skill rejection, enemy kills and exact respawn boundary,
+  disconnected respawn suppression, score-limit victory, timeout/draw, manual abort,
+  worker wire state/snapshot/results, and distinct-player/queue-mode eligibility.
+- All six isolated MySQL cases pass, including two new cases for team victories,
+  draw and replay win counts, valid-but-conflicting outcomes, and rollback of mode
+  metadata/team rows/wins when a later player's insertion fails.
+- TeamPvp, Settlement and Reconnect pass ASan and TSan (the existing process-local
+  setarch workaround is still used for TSan). SQL tests ran in Debug against the
+  disposable MySQL instance; the temporary server was stopped afterward.
+
+Reproduce:
+
+```bash
+cmake --build build/dev -j 4
+ctest --test-dir build/dev -L local --output-on-failure
+python3 tests/run_mysql_settlement.py
+cmake --build build/asan --target test_team_pvp test_settlement test_reconnect -j 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir build/asan -R '^(TeamPvp|Settlement|Reconnect)$' --output-on-failure
+cmake --build build/tsan --target test_team_pvp test_settlement test_reconnect -j 4
+TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(TeamPvp|Settlement|Reconnect)$' --output-on-failure
+```
+
+Boundaries:
+
+- This completes the server-side first PvP ruleset, not a browser-playable demo.
+  Full TCP/Redis login-match-battle end-to-end validation is still pending; matching
+  regression tests use the injectable queue backend. Real Redis RPOP changes are
+  compiled but have not been exercised against a dedicated Redis service here.
+- Respawn has no temporary invulnerability. Maps have no obstacles/collision;
+  skills retain the prior primary-target-only implementation (no true AoE/dash).
+- Queue batches live in process memory and have no crash recovery; cancellation
+  followed by immediate rejoin does not guarantee a fresh FIFO position if an older
+  Redis entry survives. This stage prevents duplicate/underfilled rooms, not every
+  matchmaking fairness or distributed-queue problem.
+- Synchronous persistence, in-memory pending results and non-durable notification
+  delivery retain the limitations documented in Stage 6. No new throughput claims.
+
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
@@ -411,8 +492,8 @@ Boundaries:
    Stage 6 captures real results and persists them transactionally/idempotently,
    tested against isolated MySQL. Provision Redis and run full TCP gameplay tests;
    add bounded asynchronous persistence and a durable result outbox separately.
-5. Implement the shared entity/GameMode structure, complete 2v2 PvP, then add
-   cooperative PvE waves/AI/boss and mode-specific end conditions.
+5. Stage 7 introduces GameMode and the first 2v2 PvP ruleset. Next generalize
+   combat entities and add cooperative PvE waves/AI/boss with mode-specific results.
 6. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway
    translates protocols only; gameplay authority stays in C++. Keep the existing
    Go bots on direct TCP for load tests.

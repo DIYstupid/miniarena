@@ -96,3 +96,36 @@ TEST_F(SettlementMysql, DifferentMatchesWithSameRoomCountSeparately) {
     // Ranking alone is not a PvP/PvE win condition: do not fabricate wins.
     EXPECT_EQ(client.getPlayer("alice")->wins, 0);
 }
+
+TEST_F(SettlementMysql, TeamVictoryAndDrawUpdateWinsIdempotently) {
+    auto charlie = client.createPlayer("charlie", "pw"); auto dan = client.createPlayer("dan", "pw");
+    BattleResult r{std::string(32, 'c'), 7, 1200,
+        {{alice, 1, 0, 7, 0, 1, 1, true}, {bob, 0, 1, 0, 7, 2, 2, false},
+         {charlie, 0, 0, 0, 0, 1, 1, true}, {dan, 0, 0, 0, 0, 2, 2, false}}, 1, 1, 1, 0, 2};
+    ASSERT_TRUE(validResult(r));
+    EXPECT_EQ(client.saveMatchResult(r), SaveResult::Stored);
+    EXPECT_EQ(client.saveMatchResult(r), SaveResult::AlreadyStored);
+    EXPECT_EQ(client.getPlayer("alice")->wins, 1); EXPECT_EQ(client.getPlayer("charlie")->wins, 1);
+    EXPECT_EQ(client.getPlayer("bob")->wins, 0); EXPECT_EQ(client.getPlayer("dan")->wins, 0);
+    EXPECT_EQ(count("battle_mode_results"), 1); EXPECT_EQ(count("battle_team_results"), 4);
+    auto conflict = r; conflict.players[0].kills = 0; conflict.players[1].kills = 1;
+    conflict.team1_score = 0; conflict.team2_score = 1; conflict.winner_team = 2;
+    for (auto& p : conflict.players) { p.won = p.team_id == 2; p.rank = p.won ? 1 : 2; }
+    ASSERT_TRUE(validResult(conflict)); EXPECT_EQ(client.saveMatchResult(conflict), SaveResult::Conflict);
+    r.match_id = std::string(32, 'd'); r.winner_team = 0; r.team2_score = 1; r.players[1].kills = 1;
+    for (auto& p : r.players) { p.won = false; p.rank = 1; }
+    EXPECT_EQ(client.saveMatchResult(r), SaveResult::Stored);
+    EXPECT_EQ(client.getPlayer("alice")->wins, 1); EXPECT_EQ(client.getPlayer("bob")->wins, 0);
+    EXPECT_EQ(client.getPlayer("alice")->total_games, 2);
+}
+
+TEST_F(SettlementMysql, TeamMetadataAndWinsRollbackWithPlayerFailure) {
+    auto charlie = client.createPlayer("charlie", "pw");
+    BattleResult r{std::string(32, 'e'), 7, 1200,
+        {{alice, 1, 0, 7, 0, 1, 1, true}, {bob, 0, 1, 0, 7, 2, 2, false},
+         {charlie, 0, 0, 0, 0, 1, 1, true}, {9999999, 0, 0, 0, 0, 2, 2, false}}, 1, 1, 1, 0, 2};
+    ASSERT_TRUE(validResult(r)); EXPECT_EQ(client.saveMatchResult(r), SaveResult::RetryableFailure);
+    EXPECT_EQ(client.getPlayer("alice")->wins, 0); EXPECT_EQ(client.getPlayer("alice")->total_games, 0);
+    EXPECT_EQ(count("battle_matches"), 0); EXPECT_EQ(count("battle_results"), 0);
+    EXPECT_EQ(count("battle_mode_results"), 0); EXPECT_EQ(count("battle_team_results"), 0);
+}

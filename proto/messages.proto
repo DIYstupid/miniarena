@@ -59,6 +59,7 @@ message MatchCancelRequest {}
 message MatchSuccessNotify {
   uint64 room_id     = 1;
   string server_addr = 2;
+  int32 mode = 3;
 }
 
 // ============================================================
@@ -81,6 +82,7 @@ message PlayerReadyRequest {}
 message BattleStartNotify {
   uint64 room_id = 1;
   int32  countdown_ms = 2;
+  int32 mode = 3;
 }
 
 // ============================================================
@@ -116,12 +118,18 @@ message PlayerState {
   int32  hp          = 6;
   int32  max_hp      = 7;
   bool   alive       = 8;
+  int32 team_id = 9;
+  uint32 respawn_ticks = 10;
 }
 
 message BattleStateNotify {
   uint64 room_id                = 1;
   uint64 tick                   = 2;
   repeated PlayerState players  = 3;
+  int32 mode = 4;
+  int32 team1_score = 5;
+  int32 team2_score = 6;
+  uint64 remaining_ticks = 7;
 }
 
 message PlayerDeathNotify {
@@ -149,6 +157,10 @@ message BattleSnapshotNotify {
   uint64 room_id                = 1;
   uint64 current_tick           = 2;
   repeated PlayerState players  = 3;
+  int32 mode = 4;
+  int32 team1_score = 5;
+  int32 team2_score = 6;
+  uint64 remaining_ticks = 7;
 }
 
 // ============================================================
@@ -158,6 +170,12 @@ message BattleSnapshotNotify {
 message BattleEndNotify {
   uint64 room_id       = 1;
   int32  duration_sec  = 2;
+  string match_id = 3;
+  int32 mode = 4;
+  int32 winner_team = 5;
+  int32 team1_score = 6;
+  int32 team2_score = 7;
+  int32 finish_reason = 8;
 }
 
 message BattleSettlementNotify {
@@ -167,4 +185,7 @@ message BattleSettlementNotify {
   int32  damage_dealt  = 4;
   int32  damage_taken  = 5;
   int32  rank          = 6;
+  string match_id = 7;
+  int32 team_id = 8;
+  bool won = 9;
 }

@@ -4,6 +4,7 @@
 #include <string>
 #include <unordered_map>
 #include "player.h"
+#include "game_mode.h"
 
 namespace miniarena {
 
@@ -26,7 +27,7 @@ struct RoomPlayerInfo {
 
 class Room {
 public:
-    Room(RoomId id, int max_players);
+    Room(RoomId id, int max_players, ModeId mode = ModeId::Sandbox);
 
     // --- Player management ---
     // Returns 0 on success, or error code (40002=full, 40003=wrong state).
@@ -44,6 +45,7 @@ public:
     void destroy();
 
     // --- Queries ---
+    ModeId mode() const noexcept { return mode_; }
     [[nodiscard]] RoomId id()         const noexcept { return room_id_; }
     [[nodiscard]] RoomState state()   const noexcept { return state_; }
     [[nodiscard]] int playerCount()   const noexcept { return static_cast<int>(players_.size()); }
@@ -54,6 +56,7 @@ public:
 
 private:
     RoomId room_id_;
+    ModeId mode_;
     RoomState state_ = RoomState::CREATED;
     int max_players_;
     int ready_count_ = 0;

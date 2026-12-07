@@ -229,11 +229,21 @@ void RedisClient::delOnline(uint64_t player_id) {
 
 // ── Match queue ───────────────────────────────────────────────────
 
-void RedisClient::pushMatchQueue(int mode, uint64_t player_id) {
-    lpush("match_queue:" + std::to_string(mode), std::to_string(player_id));
+bool RedisClient::pushMatchQueue(int mode, uint64_t player_id) {
+    return lpush("match_queue:" + std::to_string(mode), std::to_string(player_id)) >= 0;
 }
 
 std::optional<uint64_t> RedisClient::popMatchQueue(int mode, int timeout_sec) {
+    if (timeout_sec == 0) {
+        auto guard = pool_->borrow();
+        redisReply* reply = static_cast<redisReply*>(redisCommand(*guard, "RPOP %s", ("match_queue:" + std::to_string(mode)).c_str()));
+        std::optional<uint64_t> result;
+        if (reply && reply->type == REDIS_REPLY_STRING) {
+            try { result = std::stoull(std::string(reply->str, reply->len)); } catch (...) {}
+        }
+        if (reply) freeReplyObject(reply);
+        return result;
+    }
     auto val = brpop("match_queue:" + std::to_string(mode), timeout_sec);
     if (!val) return std::nullopt;
     return std::stoull(*val);

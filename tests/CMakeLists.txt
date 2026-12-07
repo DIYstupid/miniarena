@@ -203,3 +203,8 @@ add_executable(test_settlement_mysql test_settlement_mysql.cpp)
 target_link_libraries(test_settlement_mysql PRIVATE miniarena_storage gtest_main Threads::Threads)
 add_test(NAME SettlementMysql COMMAND test_settlement_mysql)
 set_tests_properties(SettlementMysql PROPERTIES LABELS "external_storage" RUN_SERIAL TRUE TIMEOUT 60)
+
+add_executable(test_team_pvp test_team_pvp.cpp)
+target_link_libraries(test_team_pvp PRIVATE miniarena_game gtest_main)
+add_test(NAME TeamPvp COMMAND test_team_pvp)
+set_tests_properties(TeamPvp PROPERTIES LABELS "local;concurrency" TIMEOUT 20)

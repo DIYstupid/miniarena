@@ -186,13 +186,27 @@ SaveResult MysqlClient::saveMatchResult(const BattleResult& result) {
         mysql_free_result(rows);
         return equal ? SaveResult::AlreadyStored : SaveResult::Conflict;
     }
+    if (result.mode != 0) {
+        std::ostringstream metadata;
+        metadata << "INSERT INTO battle_mode_results(match_id,mode,winner_team,team1_score,team2_score,finish_reason) VALUES ('"
+                 << result.match_id << "'," << result.mode << ',' << result.winner_team << ','
+                 << result.team1_score << ',' << result.team2_score << ',' << result.finish_reason << ')';
+        if (!query(metadata.str())) return SaveResult::RetryableFailure;
+    }
     for (const auto& p : result.players) {
         std::ostringstream sql;
         sql << "INSERT INTO battle_results(match_id,player_id,kills,deaths,damage_dealt,damage_taken,`rank`) VALUES ('"
             << result.match_id << "'," << p.player_id << ',' << p.kills << ',' << p.deaths << ','
             << p.damage_dealt << ',' << p.damage_taken << ',' << p.rank << ')';
         if (!query(sql.str())) return SaveResult::RetryableFailure;
-        if (!query("UPDATE players SET total_games=total_games+1 WHERE id=" + std::to_string(p.player_id)) ||
+        if (result.mode != 0) {
+            std::ostringstream team;
+            team << "INSERT INTO battle_team_results(match_id,player_id,team_id,won) VALUES ('"
+                 << result.match_id << "'," << p.player_id << ',' << p.team_id << ',' << p.won << ')';
+            if (!query(team.str())) return SaveResult::RetryableFailure;
+        }
+        if (!query("UPDATE players SET total_games=total_games+1,wins=wins+" + std::to_string(p.won ? 1 : 0) +
+                   " WHERE id=" + std::to_string(p.player_id)) ||
             mysql_affected_rows(conn) != 1) return SaveResult::RetryableFailure;
     }
     // Commit outcome may be unknown on network loss; replaying the SAME ID/result
@@ -248,6 +262,18 @@ bool MysqlClient::ensureSchema() {
             FOREIGN KEY (match_id) REFERENCES battle_matches(match_id),
             FOREIGN KEY (player_id) REFERENCES players(id)
         ) ENGINE=InnoDB)",
+        R"(CREATE TABLE IF NOT EXISTS battle_mode_results (
+            match_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+            mode INT NOT NULL, winner_team INT NOT NULL,
+            team1_score INT NOT NULL, team2_score INT NOT NULL, finish_reason INT NOT NULL,
+            FOREIGN KEY (match_id) REFERENCES battle_matches(match_id)
+        ) ENGINE=InnoDB)",
+        R"(CREATE TABLE IF NOT EXISTS battle_team_results (
+            match_id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+            player_id BIGINT UNSIGNED NOT NULL, team_id INT NOT NULL, won BOOLEAN NOT NULL,
+            PRIMARY KEY (match_id, player_id),
+            FOREIGN KEY (match_id, player_id) REFERENCES battle_results(match_id, player_id)
+        ) ENGINE=InnoDB)",
     };
     for (auto* s : schemas) {
         if (mysql_query(conn, s) != 0) {
@@ -256,12 +282,12 @@ bool MysqlClient::ensureSchema() {
         }
     }
     if (mysql_query(conn, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() "
-                         "AND table_name IN ('players','battle_matches','battle_results') AND engine='InnoDB'") != 0)
+                         "AND table_name IN ('players','battle_matches','battle_results','battle_mode_results','battle_team_results') AND engine='InnoDB'") != 0)
         return false;
     auto* result = mysql_store_result(conn);
     if (!result) return false;
     auto row = mysql_fetch_row(result);
-    bool transactional = row && row[0] && std::string(row[0]) == "3";
+    bool transactional = row && row[0] && std::string(row[0]) == "5";
     mysql_free_result(result);
     return transactional;
 }

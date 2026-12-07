@@ -2,9 +2,9 @@
 
 namespace miniarena {
 
-RoomId RoomManager::createRoom(int max_players) {
+RoomId RoomManager::createRoom(int max_players, ModeId mode) {
     RoomId id = next_room_id_.fetch_add(1);
-    rooms_[id] = std::make_unique<Room>(id, max_players);
+    rooms_[id] = std::make_unique<Room>(id, max_players, mode);
     return id;
 }
 

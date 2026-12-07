@@ -48,7 +48,8 @@ void TickEngine::processMove(BattlePlayer& p, float dir_x, float dir_y,
 void TickEngine::processAttack(BattlePlayer& attacker, BattlePlayer& target,
                                 Broadcaster* bc) {
     if (!attacker.alive || !target.alive || attacker.id == target.id ||
-        attacker.attack_cooldown_ms > 0) return;
+        attacker.attack_cooldown_ms > 0 ||
+        (attacker.team_id != 0 && attacker.team_id == target.team_id)) return;
 
     // Range check (simple: arbitrary 60px)
     float dx = target.pos_x - attacker.pos_x;
@@ -98,7 +99,8 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
         return;  // on cooldown
     }
 
-    if (!target || !target->alive || target->id == caster.id) return;
+    if (!target || !target->alive || target->id == caster.id ||
+        (caster.team_id != 0 && caster.team_id == target->team_id)) return;
     if (std::hypot(target->pos_x - caster.pos_x, target->pos_y - caster.pos_y) > skill.range)
         return;
 

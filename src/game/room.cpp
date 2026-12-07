@@ -1,9 +1,12 @@
 #include "room.h"
+#include <stdexcept>
 
 namespace miniarena {
 
-Room::Room(RoomId id, int max_players)
-    : room_id_(id), max_players_(max_players) {}
+Room::Room(RoomId id, int max_players, ModeId mode)
+    : room_id_(id), mode_(mode), max_players_(max_players) {
+    if (mode == ModeId::TeamPvp && max_players != 4) throw std::invalid_argument("PvP room capacity must be four");
+}
 
 int Room::addPlayer(PlayerId player_id, const std::string& username) {
     if (state_ != RoomState::CREATED && state_ != RoomState::WAITING_PLAYERS) {

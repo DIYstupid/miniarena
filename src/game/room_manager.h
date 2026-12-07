@@ -11,7 +11,7 @@ class RoomManager {
 public:
     RoomManager() = default;
 
-    [[nodiscard]] RoomId createRoom(int max_players);
+    [[nodiscard]] RoomId createRoom(int max_players, ModeId mode = ModeId::Sandbox);
     Room* getRoom(RoomId room_id);
     void destroyRoom(RoomId room_id);
 

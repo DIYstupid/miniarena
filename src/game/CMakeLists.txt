@@ -8,6 +8,7 @@ add_library(miniarena_game STATIC
     message_router.cpp
     game_server.cpp
     command.cpp
+    game_mode.cpp
     tick_engine.cpp
     aoi_grid.cpp
     broadcaster.cpp
