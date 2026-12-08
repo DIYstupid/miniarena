@@ -160,6 +160,8 @@ message ReconnectRequest {
 message ReconnectResponse {
   int32  error_code = 1;
   string error_msg  = 2;
+  string state = 3; // lobby, room, battle, settlement
+  uint64 room_id = 4;
 }
 
 message BattleSnapshotNotify {

@@ -389,8 +389,18 @@ void GameServer::registerHandlers() {
         battle_mgr_->dispatchCommand(s->current_room, cmd);
     });
 
+    // Publish the restored authoritative state; clients must not infer it from an old room hint.
+    auto fill_reconnect = [](miniarena::ReconnectResponse& response, const Session& session) {
+        response.set_room_id(session.current_room);
+        switch (session.state) {
+        case SessionState::IN_BATTLE: response.set_state("battle"); break;
+        case SessionState::IN_ROOM: response.set_state("room"); break;
+        case SessionState::SETTLEMENT: response.set_state("settlement"); break;
+        default: response.set_state("lobby"); break;
+        }
+    };
     // ReconnectRequest (5001)
-    router_->registerHandler(5001, [this](ConnectionId conn_id, const Frame& frame) {
+    router_->registerHandler(5001, [this, fill_reconnect](ConnectionId conn_id, const Frame& frame) {
         miniarena::ReconnectRequest req;
         if (!req.ParseFromString(frame.payload)) return;
 
@@ -419,12 +429,13 @@ void GameServer::registerHandlers() {
                                room && room->players().contains(s->player_id);
             sessions_->finishReconnect(sid, epoch, room_exists);
             miniarena::ReconnectResponse response;
+            fill_reconnect(response, *s);
             sendResponse(conn_id, 5002, response.SerializeAsString());
             return;
         }
         battle_mgr_->reconnect(s->player_id, s->current_room, epoch,
-            [this, sid, epoch, conn_id](bool restored, std::string snapshot) {
-                lobby_.post([this, sid, epoch, conn_id, restored, snapshot = std::move(snapshot)] {
+            [this, sid, epoch, conn_id, fill_reconnect](bool restored, std::string snapshot) {
+                lobby_.post([this, sid, epoch, conn_id, fill_reconnect, restored, snapshot = std::move(snapshot)] {
                     auto* current = sessions_->getBySession(sid);
                     const bool battle_restored = restored && current && current->resume_state == SessionState::IN_BATTLE;
                     const bool settling = current && current->resume_state == SessionState::SETTLEMENT &&
@@ -435,6 +446,7 @@ void GameServer::registerHandlers() {
                         response.set_error_code(40001);
                         response.set_error_msg("Battle unavailable; session restored to lobby");
                     }
+                    fill_reconnect(response, *current);
                     // FIFO enqueue: acknowledgement, snapshot, then worker Tick messages.
                     sendResponse(conn_id, 5002, response.SerializeAsString());
                     if (battle_restored) sendResponse(conn_id, 5003, snapshot);

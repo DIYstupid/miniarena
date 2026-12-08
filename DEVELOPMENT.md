@@ -604,6 +604,60 @@ Boundaries:
 - Persistence is still synchronous and pending retries are memory-only; this stage
   does not add crash recovery or durable result notification delivery.
 
+## Stage 9: browser Canvas client and WebSocket gateway (2026-12-09)
+
+Implemented:
+
+1. Native browser Canvas client: login/auto-registration, PvE/PvP matchmaking,
+   automatic ready, keyboard movement, click/nearest-target attack and skills,
+   authoritative entities/HP/scores/waves/timer, settlement and rematching UI.
+2. Node gateway maps one WebSocket to one TCP connection and translates JSON to
+   existing framed Protobuf. IDs remain decimal strings throughout JSON conversion,
+   including NPC IDs above 2^63. Runtime dependencies and lockfile are committed;
+   browser assets are local and require no CDN or frontend bundling step.
+3. Gateway validates Origin, request IDs, uint64 ranges, payload/frame lengths and
+   finite coordinates. It has connection, input-rate, queued-byte and connect-timeout
+   limits and closes both sides on failures; TCP parsing handles partial/coalesced
+   frames. Static routes are allowlisted and include a same-origin CSP.
+4. ReconnectResponse appends authoritative state and room ID without changing old
+   tags. Browser restores the same tab's session, waits for the battle snapshot, or
+   returns to the lobby when the old battle has settled. Movement stops on blur.
+   Real integration found the existing network heartbeat deadline is about 5 seconds;
+   browser heartbeat is therefore sent every 2 seconds, not on the deadline.
+5. Server executable accepts environment configuration for ports, DB credentials and
+   battle Tick limit. A reproducible runner provisions disposable MySQL/Redis and
+   can either run acceptance tests or serve an interactive temporary demo.
+
+Verification:
+
+- 19/19 local CTest entries passed after C++/Protobuf changes.
+- 6/6 Node gateway tests passed: exact uint64 transport, TCP fragmentation/coalescing,
+  invalid frame rejection, live WS/TCP translation and teardown, static routing,
+  Origin rejection, malformed/oversized requests, and connection admission limit.
+- Real browser + gateway + C++ + Redis + MySQL passed PvE login, matching, keyboard
+  movement/skill targeting, damage observation, reconnect snapshot and settlement.
+  Four actual WebSocket clients then completed PvP match/start/timeout settlement.
+  Post-settlement reconnect returned authoritative lobby state with room ID zero.
+- Direct SQL checks passed: two matches, six human battle rows, sum(total_games)=6.
+  These checks exercise real Redis matching, replacing Stage 7/8's pending E2E check.
+- Desktop (1440px) and narrow (390px) browser screenshots inspected; no horizontal
+  overflow or browser JS errors. Narrow layout is readable, but combat requires a
+  keyboard; no touch controls are implemented.
+- The temporary demo startup and Ctrl+C cleanup were verified; all four test ports
+  were released.
+- npm dependency audit reported zero vulnerabilities at installation. This is not
+  a comprehensive security review. No throughput or saturation capacity is claimed.
+
+See [web/README.md](web/README.md) for commands, environment, protocol and limits.
+The actual browser test used installed Windows Chrome 158 / Node 24 through WSL;
+WSL gateway used Node 22.23.5. Downloaded Linux Chromium was not required.
+
+Boundaries: no client prediction/interpolation, no public TLS deployment, no account
+security migration, no durable settlement replay to a disconnected client. Pending
+server settlement retries remain memory-only and persistence remains synchronous.
+Gateway limits do not bound every lobby/logic/storage queue. Mandatory stress/soak
+and failure-recovery acceptance remains the next stage.
+
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
@@ -615,15 +669,16 @@ Boundaries:
    and measure scheduling behavior under load later.
 4. Stage 5 implements connection generations and ordered reconnect snapshots.
    Stage 6 captures real results and persists them transactionally/idempotently,
-   tested against isolated MySQL. Provision Redis and run full TCP gameplay tests;
-   add bounded asynchronous persistence and a durable result outbox separately.
+   tested against isolated MySQL. Stage 9 validates full TCP/Redis gameplay; add
+   bounded asynchronous persistence and a durable result outbox separately.
 5. Stage 7 implements 2v2 PvP. Stage 8 generalizes combat entities and implements
    cooperative PvE waves/AI/boss with mode-specific results and human-only settlement.
-6. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway
-   translates protocols only; gameplay authority stays in C++. Keep the existing
-   Go bots on direct TCP for load tests.
+6. Stage 9 implements the browser Canvas client and WS-to-TCP gateway and validates
+   real PvE/PvP flows with isolated databases. Keep existing Go bots on direct TCP
+   for server load tests; measure the gateway separately.
 7. Complete the mandatory load/stress/soak and fault-recovery acceptance above.
    Deliver bot scenarios, collection scripts, raw evidence, a capacity report and
    a controlled before/after optimization comparison.
 
-No browser client, gateway or performance optimization has been implemented yet.
+The browser client and gateway are implemented. Current-branch stress measurements
+and evidence-based performance optimization remain pending.

@@ -31,3 +31,6 @@ Thumbs.db
 # Dependencies
 robot/vendor/
 docs/
+
+web/node_modules/
+web/test-results/

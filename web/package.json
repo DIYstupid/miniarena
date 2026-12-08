@@ -1,0 +1,23 @@
+{
+  "name": "miniarena-web",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test --test-timeout=10000 test/*.test.mjs",
+    "test:e2e": "node test/e2e.mjs",
+    "format": "prettier --write *.mjs public/* test/*.mjs package.json",
+    "format:check": "prettier --check *.mjs public/* test/*.mjs package.json"
+  },
+  "dependencies": {
+    "protobufjs": "8.8.1",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "playwright": "1.65.2",
+    "prettier": "3.10.2"
+  }
+}

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>MiniArena · 战斗大厅</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <a class="brand" href="/">M<span>MiniArena</span></a>
+        <div class="connection">
+          <i id="lamp"></i><span id="connection">连接中</span>
+        </div>
+      </header>
+      <section class="intro">
+        <div>
+          <p class="eyebrow">多人实时战斗</p>
+          <h1>集结，进入竞技场。</h1>
+          <p class="muted">与队友迎战三波敌人，或加入 2v2 对抗。</p>
+        </div>
+        <span class="tag">服务器权威战斗 · 20 Hz</span>
+      </section>
+      <div class="layout">
+        <aside>
+          <section class="card">
+            <h2>战斗大厅</h2>
+            <form id="login">
+              <label for="username">玩家名称</label
+              ><input
+                id="username"
+                maxlength="64"
+                autocomplete="username"
+                placeholder="输入玩家名称"
+                required
+              /><label for="password">密码</label
+              ><input
+                id="password"
+                type="password"
+                maxlength="128"
+                autocomplete="current-password"
+                placeholder="首次登录会创建账号"
+                required
+              /><button id="loginButton" type="submit">登录 / 创建账号</button>
+            </form>
+            <div id="identity" hidden></div>
+            <label for="mode">选择模式</label
+            ><select id="mode">
+              <option value="2">合作 PvE · 2–4 人</option>
+              <option value="1">团队 PvP · 2v2</option>
+            </select>
+            <p id="modeHint" class="hint">
+              三波敌人，最终迎战 Boss。至少两人开始。
+            </p>
+            <button id="match" disabled>开始匹配</button
+            ><button id="cancel" class="secondary" hidden>取消匹配</button
+            ><button id="disconnect" class="secondary" disabled>
+              断线重连演示
+            </button>
+            <p id="status" role="status">正在连接网关…</p>
+          </section>
+          <section class="card controls">
+            <h2>操作指南</h2>
+            <p><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 或方向键移动</p>
+            <p>
+              <kbd>J</kbd> 普通攻击　<kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 技能
+            </p>
+            <p class="muted">
+              点击敌人锁定目标；未锁定时选择最近敌人。进入房间后自动准备。
+            </p>
+            <p class="hint">需要不同玩家：在独立标签页登录不同账号。</p>
+          </section>
+        </aside>
+        <section class="arena-panel">
+          <div class="arena-top">
+            <div>
+              <span class="eyebrow">ARENA</span>
+              <h2 id="arenaTitle">等待玩家入场</h2>
+            </div>
+            <div id="score">— : —</div>
+          </div>
+          <div class="arena-wrap">
+            <canvas
+              id="arena"
+              width="1000"
+              height="640"
+              aria-label="实时战斗画面，使用键盘移动和攻击"
+            ></canvas>
+            <div id="overlay">
+              <strong>准备好了吗？</strong><span>登录后选择模式并开始匹配</span>
+            </div>
+          </div>
+          <footer class="arena-bottom">
+            <span id="wave">尚未进入战斗</span><span id="tick">Tick —</span
+            ><span id="remaining">— 秒</span>
+          </footer>
+          <div id="result" hidden></div>
+          <div class="legend">
+            <span class="ally">● 自己 / 队友</span
+            ><span class="enemy">● 敌人</span><span class="boss">◆ Boss</span
+            ><span>外圈表示当前目标</span>
+          </div>
+        </section>
+      </div>
+      <section class="activity">
+        <h2>战斗动态</h2>
+        <ol id="events" aria-live="polite"></ol>
+      </section>
+      <footer class="page-footer">
+        MiniArena · 本地演示环境 <span>移动、伤害与胜负均由服务器确认</span>
+      </footer>
+    </main>
+  </body>
+</html>
