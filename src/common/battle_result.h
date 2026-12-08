@@ -41,18 +41,24 @@ inline std::string canonicalResult(const BattleResult& result) {
 inline bool validResult(const BattleResult& r) {
     if (r.match_id.size() != 32 || r.room_id == 0 || r.players.empty()) return false;
     for (char c : r.match_id) if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    if (r.mode < 0 || r.mode > 1 || r.winner_team < 0 || r.winner_team > 2 ||
+    if (r.mode < 0 || r.mode > 2 || r.winner_team < 0 || r.winner_team > 2 ||
         r.team1_score < 0 || r.team2_score < 0) return false;
     if (r.mode == 0 && (r.winner_team || r.team1_score || r.team2_score || r.finish_reason)) return false;
     if (r.mode == 1 && (r.players.size() != 4 || r.finish_reason < 1 || r.finish_reason > 3)) return false;
+    if (r.mode == 2 && (r.players.size() < 2 || r.players.size() > 4 || r.finish_reason < 2 || r.finish_reason > 5)) return false;
     int team1 = 0, team2 = 0;
+    int64_t pve_kills = 0, pve_deaths = 0;
     int64_t kills1 = 0, kills2 = 0;
     std::unordered_set<uint64_t> ids;
     for (const auto& p : r.players) {
-        if (!p.player_id || !ids.insert(p.player_id).second || p.kills < 0 || p.deaths < 0 ||
+        if (!p.player_id || p.player_id >= (uint64_t{1} << 63) || !ids.insert(p.player_id).second || p.kills < 0 || p.deaths < 0 ||
             p.damage_dealt < 0 || p.damage_taken < 0 || p.rank < 1 ||
             static_cast<size_t>(p.rank) > r.players.size()) return false;
         if (r.mode == 0 && (p.team_id || p.won)) return false;
+        if (r.mode == 2) {
+            if (p.team_id != 1 || p.won != (r.winner_team == 1)) return false;
+            pve_kills += p.kills; pve_deaths += p.deaths;
+        }
         if (r.mode == 1) {
             if (p.team_id == 1) { ++team1; kills1 += p.kills; }
             else if (p.team_id == 2) { ++team2; kills2 += p.kills; }
@@ -61,6 +67,10 @@ inline bool validResult(const BattleResult& r) {
         }
     }
     if (r.mode == 0) return true;
+    if (r.mode == 2) {
+        const int expected = r.finish_reason == 4 ? 1 : r.finish_reason == 3 ? 0 : 2;
+        return r.winner_team == expected && pve_kills == r.team1_score && pve_deaths == r.team2_score;
+    }
     if (team1 != 2 || team2 != 2 || kills1 != r.team1_score || kills2 != r.team2_score) return false;
     const int expected = r.finish_reason == 3 || kills1 == kills2 ? 0 : kills1 > kills2 ? 1 : 2;
     return r.winner_team == expected;

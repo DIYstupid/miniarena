@@ -35,6 +35,7 @@ void GameServer::start() {
         lobby_.start(std::chrono::milliseconds(config_.match_interval_ms), [this] {
             matcher_->tryMatch(0);
             matcher_->tryMatch(1);
+            matcher_->tryMatch(2);
             sessions_->cleanupExpired();
             battle_mgr_->retrySettlements();
         });

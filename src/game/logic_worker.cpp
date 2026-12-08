@@ -74,6 +74,11 @@ void LogicWorker::addRoom(Room* room,
                            std::string match_id, uint64_t max_ticks) {
     if (room->mode() == ModeId::TeamPvp && init_players.size() != 4)
         throw std::invalid_argument("Team PvP requires four players");
+    if (room->mode() == ModeId::CoopPve && (init_players.size() < 2 || init_players.size() > 4))
+        throw std::invalid_argument("PvE requires 2-4 players");
+    for (const auto& [id, p] : init_players)
+        if (!id || id >= kFirstNpcId || id != p.id || p.kind != EntityKind::Player)
+            throw std::invalid_argument("Invalid initial player entity");
     auto data = std::make_shared<std::unordered_map<PlayerId, BattlePlayer>>(
         std::move(init_players));
     {
@@ -95,7 +100,7 @@ BattleResult LogicWorker::freeze(RoomId id, RoomState& rs) {
     rs.finished = true;
     BattleResult result{rs.match_id, id, rs.tick, {}};
     for (const auto& [pid, p] : rs.players)
-        result.players.push_back({pid, p.kills, p.deaths, p.damage_dealt, p.damage_taken, 0});
+        if (p.kind == EntityKind::Player) result.players.push_back({pid, p.kills, p.deaths, p.damage_dealt, p.damage_taken, 0});
     std::sort(result.players.begin(), result.players.end(), [](const auto& a, const auto& b) {
         if (a.kills != b.kills) return a.kills > b.kills;
         if (a.damage_dealt != b.damage_dealt) return a.damage_dealt > b.damage_dealt;
@@ -179,7 +184,7 @@ void LogicWorker::drainPendingOps() {
         case RoomOp::MarkDisconnected:
             if (auto it = rooms_.find(op.room_id); it != rooms_.end()) {
                 auto player = it->second.players.find(op.player_id);
-                if (player == it->second.players.end() || player->second.connection_epoch != op.epoch ||
+                if (player == it->second.players.end() || player->second.kind != EntityKind::Player || player->second.connection_epoch != op.epoch ||
                     it->second.disconnected.contains(op.player_id)) break;
                 {
                     player->second.moving = false;
@@ -196,7 +201,7 @@ void LogicWorker::drainPendingOps() {
                 auto& rs = room->second;
                 auto p = rs.players.find(op.player_id);
                 auto disconnected = rs.disconnected.find(op.player_id);
-                if (!rs.finished && p != rs.players.end() && op.epoch > p->second.connection_epoch &&
+                if (!rs.finished && p != rs.players.end() && p->second.kind == EntityKind::Player && op.epoch > p->second.connection_epoch &&
                     disconnected != rs.disconnected.end() &&
                     std::chrono::steady_clock::now() - disconnected->second < std::chrono::seconds(30)) {
                     p->second.connection_epoch = op.epoch;
@@ -252,7 +257,7 @@ void LogicWorker::tick() {
             auto& cmds = by_room[room_id];
             std::erase_if(cmds, [&](const Command& cmd) {
                 auto p = rs.players.find(cmd.player_id);
-                return p == rs.players.end() || rs.disconnected.contains(cmd.player_id) ||
+                return p == rs.players.end() || p->second.kind != EntityKind::Player || rs.disconnected.contains(cmd.player_id) ||
                        p->second.connection_epoch != cmd.connection_epoch;
             });
             // Expand legacy broadcaster room sentinel here, while the owning
@@ -261,8 +266,8 @@ void LogicWorker::tick() {
             room_bc.setSendCallback([&](PlayerId recipient, uint32_t message, const std::string& data) {
                 if (recipient == 0) {
                     for (const auto& [pid, player] : rs.players)
-                        if (!rs.disconnected.contains(pid)) outbound.push_back({pid, room_id, player.connection_epoch, message, data});
-                } else if (rs.players.contains(recipient) && !rs.disconnected.contains(recipient)) {
+                        if (player.kind == EntityKind::Player && !rs.disconnected.contains(pid)) outbound.push_back({pid, room_id, player.connection_epoch, message, data});
+                } else if (rs.players.contains(recipient) && rs.players.at(recipient).kind == EntityKind::Player && !rs.disconnected.contains(recipient)) {
                     outbound.push_back({recipient, room_id, rs.players.at(recipient).connection_epoch, message, data});
                 }
             });
@@ -270,24 +275,30 @@ void LogicWorker::tick() {
                 std::unordered_set<PlayerId> disconnected;
                 for (const auto& [pid, since] : rs.disconnected) disconnected.insert(pid);
                 rs.mode->beforeTick(rs.players, disconnected);
+                auto ai = rs.mode->serverCommands(rs.players);
+                cmds.insert(cmds.end(), ai.begin(), ai.end());
             }
             rs.engine.processTick(rs.players, std::move(cmds), &room_bc, &rs.aoi);
             ++rs.tick;
             const bool mode_finished = rs.mode ? rs.mode->afterTick(rs.players, rs.tick, rs.max_ticks) :
                                                 rs.max_ticks > 0 && rs.tick >= rs.max_ticks;
+            for (const auto& [id, e] : rs.players) rs.aoi.update(id, e.pos_x, e.pos_y);
             const auto mode_state = rs.mode ? rs.mode->state() : ModeState{};
             for (const auto& [recipient, player] : rs.players) {
-                if (rs.disconnected.contains(recipient)) continue;
+                if (player.kind != EntityKind::Player || rs.disconnected.contains(recipient)) continue;
                 miniarena::BattleStateNotify state;
                 state.set_room_id(room_id);
                 state.set_tick(rs.tick);
                 state.set_mode(static_cast<int>(rs.mode_id));
+                state.set_wave(mode_state.wave); state.set_total_waves(mode_state.total_waves);
+                state.set_remaining_enemies(mode_state.remaining_enemies); state.set_boss_alive(mode_state.boss_alive);
                 state.set_team1_score(mode_state.team1_score); state.set_team2_score(mode_state.team2_score);
                 state.set_remaining_ticks(rs.tick < rs.max_ticks ? rs.max_ticks - rs.tick : 0);
                 for (auto pid : rs.aoi.getNearby(recipient)) {
                     const auto& bp = rs.players.at(pid);
                     auto* ps = state.add_players();
-                    ps->set_player_id(bp.id);
+                    ps->set_player_id(bp.kind == EntityKind::Player ? bp.id : 0);
+                    ps->set_entity_id(bp.id); ps->set_entity_kind(static_cast<int>(bp.kind));
                     ps->set_position_x(bp.pos_x);
                     ps->set_position_y(bp.pos_y);
                     ps->set_direction_x(bp.dir_x);
@@ -321,12 +332,15 @@ std::string LogicWorker::getSnapshot(RoomId room_id) const {
     const auto& rs = it->second;
     const auto mode_state = rs.mode ? rs.mode->state() : ModeState{};
     snap.set_mode(static_cast<int>(rs.mode_id));
+    snap.set_wave(mode_state.wave); snap.set_total_waves(mode_state.total_waves);
+    snap.set_remaining_enemies(mode_state.remaining_enemies); snap.set_boss_alive(mode_state.boss_alive);
     snap.set_team1_score(mode_state.team1_score); snap.set_team2_score(mode_state.team2_score);
     snap.set_remaining_ticks(rs.tick < rs.max_ticks ? rs.max_ticks - rs.tick : 0);
 
     for (auto& [pid, bp] : it->second.players) {
         auto* ps = snap.add_players();
-        ps->set_player_id(bp.id);
+        ps->set_player_id(bp.kind == EntityKind::Player ? bp.id : 0);
+        ps->set_entity_id(bp.id); ps->set_entity_kind(static_cast<int>(bp.kind));
         ps->set_position_x(bp.pos_x);
         ps->set_position_y(bp.pos_y);
         ps->set_direction_x(bp.dir_x);

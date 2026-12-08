@@ -5,6 +5,7 @@ namespace miniarena {
 
 Room::Room(RoomId id, int max_players, ModeId mode)
     : room_id_(id), mode_(mode), max_players_(max_players) {
+    if (mode == ModeId::CoopPve && (max_players < 2 || max_players > 4)) throw std::invalid_argument("PvE room capacity must be 2-4");
     if (mode == ModeId::TeamPvp && max_players != 4) throw std::invalid_argument("PvP room capacity must be four");
 }
 

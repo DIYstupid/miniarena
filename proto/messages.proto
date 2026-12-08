@@ -120,6 +120,8 @@ message PlayerState {
   bool   alive       = 8;
   int32 team_id = 9;
   uint32 respawn_ticks = 10;
+  uint64 entity_id = 11; // Always present; player_id is zero for NPCs.
+  int32 entity_kind = 12; // 0 player, 1 monster, 2 boss.
 }
 
 message BattleStateNotify {
@@ -130,12 +132,19 @@ message BattleStateNotify {
   int32 team1_score = 5;
   int32 team2_score = 6;
   uint64 remaining_ticks = 7;
+  int32 wave = 8;
+  int32 total_waves = 9;
+  int32 remaining_enemies = 10;
+  bool boss_alive = 11;
 }
 
 message PlayerDeathNotify {
   uint64 player_id   = 1;
   uint64 killer_id   = 2;
   int32  death_count = 3;
+  uint64 entity_id = 4;
+  uint64 killer_entity_id = 5;
+  int32 entity_kind = 6;
 }
 
 // ============================================================
@@ -161,6 +170,10 @@ message BattleSnapshotNotify {
   int32 team1_score = 5;
   int32 team2_score = 6;
   uint64 remaining_ticks = 7;
+  int32 wave = 8;
+  int32 total_waves = 9;
+  int32 remaining_enemies = 10;
+  bool boss_alive = 11;
 }
 
 // ============================================================

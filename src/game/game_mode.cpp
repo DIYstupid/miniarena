@@ -56,6 +56,7 @@ void TeamPvpMode::decorate(BattleResult& result, const std::unordered_map<Player
     }
 }
 std::unique_ptr<GameMode> makeGameMode(ModeId id) {
+    if (id == ModeId::CoopPve) return std::make_unique<CoopPveMode>();
     if (id == ModeId::Sandbox) return nullptr;
     if (id == ModeId::TeamPvp) return std::make_unique<TeamPvpMode>();
     throw std::invalid_argument("Unsupported game mode");

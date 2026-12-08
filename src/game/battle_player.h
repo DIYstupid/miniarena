@@ -7,9 +7,12 @@
 
 namespace miniarena {
 
-// Combat attributes for a player inside a battle room.
-struct BattlePlayer {
+enum class EntityKind : int { Player = 0, Monster = 1, Boss = 2 };
+inline constexpr uint64_t kFirstNpcId = uint64_t{1} << 63;
+// Shared combat state; NPC IDs are room-local and never account IDs.
+struct BattleEntity {
     PlayerId id = 0;
+    EntityKind kind = EntityKind::Player;
     uint64_t connection_epoch = 1;
     std::string username;
 
@@ -44,4 +47,5 @@ struct BattlePlayer {
     int32_t damage_taken = 0;
 };
 
+using BattlePlayer = BattleEntity; // Compatibility for existing simulation callers.
 }  // namespace miniarena

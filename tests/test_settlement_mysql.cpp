@@ -129,3 +129,17 @@ TEST_F(SettlementMysql, TeamMetadataAndWinsRollbackWithPlayerFailure) {
     EXPECT_EQ(count("battle_matches"), 0); EXPECT_EQ(count("battle_results"), 0);
     EXPECT_EQ(count("battle_mode_results"), 0); EXPECT_EQ(count("battle_team_results"), 0);
 }
+
+TEST_F(SettlementMysql, PvePartyWinReplayAndLossOnlyWriteHumanAccounts) {
+    BattleResult r{std::string(32, 'f'), 8, 100,
+        {{alice, 6, 0, 2450, 0, 1, 1, true}, {bob, 0, 1, 0, 1000, 1, 1, true}}, 2, 1, 6, 1, 4};
+    ASSERT_TRUE(validResult(r)); EXPECT_EQ(client.saveMatchResult(r), SaveResult::Stored);
+    EXPECT_EQ(client.saveMatchResult(r), SaveResult::AlreadyStored);
+    EXPECT_EQ(count("battle_results"), 2); EXPECT_EQ(count("battle_team_results"), 2);
+    EXPECT_EQ(client.getPlayer("alice")->wins, 1); EXPECT_EQ(client.getPlayer("bob")->wins, 1);
+    r.match_id = std::string(32, '1'); r.winner_team = 2; r.finish_reason = 2;
+    for (auto& p : r.players) { p.won = false; p.rank = 2; }
+    EXPECT_EQ(client.saveMatchResult(r), SaveResult::Stored);
+    EXPECT_EQ(client.getPlayer("alice")->wins, 1); EXPECT_EQ(client.getPlayer("bob")->wins, 1);
+    EXPECT_EQ(client.getPlayer("alice")->total_games, 2); EXPECT_EQ(count("battle_results"), 4);
+}

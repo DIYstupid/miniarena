@@ -19,7 +19,7 @@ MatchManager::MatchManager(RoomManager* rooms, SessionManager* sessions, RedisCl
     }
 }
 int MatchManager::joinQueue(PlayerId player_id, int mode) {
-    if (mode != 0 && mode != 1) return 40003;
+    if (mode != 0 && mode != 1 && mode != 2) return 40003;
     auto* s = sessions_->getByPlayer(player_id);
     if (!s) return 20002;
     if (s->state == SessionState::MATCHING && s->match_mode == mode) return 0;
@@ -38,7 +38,7 @@ int MatchManager::leaveQueue(PlayerId player_id) {
     return 0;
 }
 RoomId MatchManager::tryMatch(int mode) {
-    if (mode != 0 && mode != 1) return 0;
+    if (mode != 0 && mode != 1 && mode != 2) return 0;
     auto& waiting = waiting_[mode];
     auto eligible = [&](PlayerId pid) {
         auto* s = sessions_->getByPlayer(pid);
@@ -53,9 +53,10 @@ RoomId MatchManager::tryMatch(int mode) {
         if (!pid) break;
         if (eligible(*pid) && present.insert(*pid).second) waiting.push_back(*pid);
     }
-    const size_t required = mode == 1 ? 4 : static_cast<size_t>(room_size_);
+    const size_t minimum = mode == 2 ? 2 : mode == 1 ? 4 : static_cast<size_t>(room_size_);
     RoomId first = 0;
-    while (waiting.size() >= required) {
+    while (waiting.size() >= minimum) {
+        const size_t required = mode == 2 ? std::min(size_t{4}, waiting.size()) : minimum;
         auto rid = rooms_->createRoom(static_cast<int>(required), static_cast<ModeId>(mode));
         if (!first) first = rid;
         auto* room = rooms_->getRoom(rid);

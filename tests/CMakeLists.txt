@@ -208,3 +208,8 @@ add_executable(test_team_pvp test_team_pvp.cpp)
 target_link_libraries(test_team_pvp PRIVATE miniarena_game gtest_main)
 add_test(NAME TeamPvp COMMAND test_team_pvp)
 set_tests_properties(TeamPvp PROPERTIES LABELS "local;concurrency" TIMEOUT 20)
+
+add_executable(test_coop_pve test_coop_pve.cpp)
+target_link_libraries(test_coop_pve PRIVATE miniarena_game gtest_main)
+add_test(NAME CoopPve COMMAND test_coop_pve)
+set_tests_properties(CoopPve PROPERTIES LABELS "local;concurrency" TIMEOUT 20)

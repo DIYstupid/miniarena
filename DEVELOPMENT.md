@@ -536,6 +536,74 @@ Boundaries:
 - Synchronous persistence, in-memory pending results and non-durable notification
   delivery retain the limitations documented in Stage 6. No new throughput claims.
 
+## Stage 8: cooperative PvE (2026-12-08)
+
+Implemented:
+
+1. `BattleEntity` distinguishes human players, monsters and bosses; `BattlePlayer`
+   remains an alias for existing callers. The high bit of a uint64 ID is reserved
+   for room-local NPCs. Network input, recipient fanout, reconnect and settlement
+   accept human entities only; initial rosters reject invalid/reserved identities.
+2. Match mode 2 forms parties of 2-4 eligible players. Each matching pass takes up
+   to four, starts with at least two and leaves a single remainder waiting. There
+   is no party invitation or grace window to wait for a full four-player team yet.
+3. `CoopPveMode` creates three waves: N monsters, N+1 monsters, then one boss.
+   Server AI selects the nearest living human (ID breaks distance ties), chases,
+   stops and attacks through the same TickEngine commands and cooldowns as players.
+   Bosses use existing skill 1 at close range, then basic attacks during cooldown.
+4. Players share team 1, enemies team 2; friendly fire is rejected. PvE has no
+   respawn. Clearing the boss credits every party member, including dead members.
+   A whole-party wipe loses; otherwise final clear wins even at the deadline;
+   otherwise reaching the configured Tick limit loses. Manual finish is an abort.
+   Finish reasons are 2 timeout, 3 abort, 4 dungeon clear, 5 party wipe.
+5. Snapshots/state include entity ID/kind, wave, total waves, alive enemy count and
+   boss status. Existing protobuf field numbers remain intact. The legacy repeated
+   `players` field now contains combat entities; NPC `player_id` is zero and clients
+   must key entities by `entity_id`. Death notifications carry equivalent entity
+   identities. JavaScript clients must preserve uint64 IDs using strings/BigInt.
+6. PvE reuses connection epochs and reconnect snapshots, immutable result capture,
+   and transactional idempotent persistence. Only human accounts produce ledger
+   rows; victory increments all human teammates' wins once. Mode metadata uses
+   existing additive tables without a schema migration. Old canonical result
+   encodings remain unchanged; mode 2 uses the existing versioned suffix.
+
+Verification:
+
+- 19/19 local CTest entries passed. New CoopPve suite has 8 cases, including
+  shared-Tick full combat through three waves, deadline/wipe precedence, server AI,
+  boss skill/death identity, forged NPC command rejection and reconnect snapshots.
+- TeamPvp suite now has 12 cases, including PvE party sizes 2, 3 and 4.
+- 7/7 isolated real MySQL cases passed, including PvE win replay, dead teammate
+  victory credit, timeout loss and human-only ledger rows.
+- CoopPve, TeamPvp, Settlement and Reconnect passed ASan and TSan.
+
+Reproduce from the WSL checkout:
+
+```bash
+cmake --build build/dev -j 4
+ctest --test-dir build/dev -L local --output-on-failure
+python3 tests/run_mysql_settlement.py
+cmake --build build/asan --target test_coop_pve test_team_pvp test_settlement test_reconnect -j 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ctest --test-dir build/asan -R '^(CoopPve|TeamPvp|Settlement|Reconnect)$' --output-on-failure
+cmake --build build/tsan --target test_coop_pve test_team_pvp test_settlement test_reconnect -j 4
+TSAN_OPTIONS=halt_on_error=1 setarch x86_64 -R ctest --test-dir build/tsan -R '^(CoopPve|TeamPvp|Settlement|Reconnect)$' --output-on-failure
+```
+
+Boundaries:
+
+- This is a server-side ruleset with automated simulations, not a playable browser
+  demo or full TCP/Redis gameplay validation. Browser/gateway and stress acceptance
+  remain required next work; no new capacity claims are made.
+- AI uses direct-line chasing without obstacles, navigation or telegraphed attacks.
+  Skill 1 still affects its primary target only. Combat numbers are initial tuning,
+  not balance measurements. The default match limit remains 1200 ticks (60 seconds
+  of simulated time). Disconnected living players remain vulnerable; the existing
+  30-second disconnect grace eventually kills them if still alive.
+- Dead NPCs remain until room cleanup; this is bounded to at most 10 NPC entities
+  per four-player room. New waves enter AOI before that Tick's state serialization.
+- Persistence is still synchronous and pending retries are memory-only; this stage
+  does not add crash recovery or durable result notification delivery.
+
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
@@ -549,8 +617,8 @@ Boundaries:
    Stage 6 captures real results and persists them transactionally/idempotently,
    tested against isolated MySQL. Provision Redis and run full TCP gameplay tests;
    add bounded asynchronous persistence and a durable result outbox separately.
-5. Stage 7 introduces GameMode and the first 2v2 PvP ruleset. Next generalize
-   combat entities and add cooperative PvE waves/AI/boss with mode-specific results.
+5. Stage 7 implements 2v2 PvP. Stage 8 generalizes combat entities and implements
+   cooperative PvE waves/AI/boss with mode-specific results and human-only settlement.
 6. Add a small browser Canvas client and a WebSocket-to-TCP gateway. The gateway
    translates protocols only; gameplay authority stays in C++. Keep the existing
    Go bots on direct TCP for load tests.

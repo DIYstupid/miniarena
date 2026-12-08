@@ -9,6 +9,7 @@ add_library(miniarena_game STATIC
     game_server.cpp
     command.cpp
     game_mode.cpp
+    coop_pve_mode.cpp
     tick_engine.cpp
     aoi_grid.cpp
     broadcaster.cpp

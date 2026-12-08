@@ -76,8 +76,10 @@ void TickEngine::processAttack(BattlePlayer& attacker, BattlePlayer& target,
         // Broadcast death
         if (bc) {
             miniarena::PlayerDeathNotify notify;
-            notify.set_player_id(target.id);
-            notify.set_killer_id(attacker.id);
+            notify.set_player_id(target.kind == EntityKind::Player ? target.id : 0);
+            notify.set_entity_id(target.id); notify.set_entity_kind(static_cast<int>(target.kind));
+            notify.set_killer_id(attacker.kind == EntityKind::Player ? attacker.id : 0);
+            notify.set_killer_entity_id(attacker.id);
             notify.set_death_count(target.deaths);
             std::string data;
             notify.SerializeToString(&data);
@@ -123,8 +125,10 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
                 caster.kills++;
                 if (bc) {
                     miniarena::PlayerDeathNotify notify;
-                    notify.set_player_id(target->id);
-                    notify.set_killer_id(caster.id);
+                    notify.set_player_id(target->kind == EntityKind::Player ? target->id : 0);
+                    notify.set_entity_id(target->id); notify.set_entity_kind(static_cast<int>(target->kind));
+                    notify.set_killer_id(caster.kind == EntityKind::Player ? caster.id : 0);
+                    notify.set_killer_entity_id(caster.id);
                     notify.set_death_count(target->deaths);
                     bc->broadcastToRoom(4005, notify.SerializeAsString());
                 }
@@ -150,8 +154,10 @@ void TickEngine::processSkill(BattlePlayer& caster, BattlePlayer* target,
 
                     if (bc) {
                         miniarena::PlayerDeathNotify notify;
-                        notify.set_player_id(target->id);
-                        notify.set_killer_id(caster.id);
+                        notify.set_player_id(target->kind == EntityKind::Player ? target->id : 0);
+                        notify.set_entity_id(target->id); notify.set_entity_kind(static_cast<int>(target->kind));
+                        notify.set_killer_id(caster.kind == EntityKind::Player ? caster.id : 0);
+                        notify.set_killer_entity_id(caster.id);
                         notify.set_death_count(target->deaths);
                         std::string data;
                         notify.SerializeToString(&data);

@@ -143,7 +143,7 @@ TEST_F(PvpMatch, RequiresFourUniqueEligiblePlayersAndKeepsPartialBatch) {
 }
 TEST_F(PvpMatch, ModeQueuesAreIsolatedAndUnsupportedModesRejected) {
     for (int id = 1; id <= 4; ++id) login(id);
-    EXPECT_NE(matcher.joinQueue(1, 2), 0);
+    EXPECT_NE(matcher.joinQueue(1, 99), 0);
     matcher.joinQueue(1, 0); matcher.joinQueue(2, 0); matcher.joinQueue(3, 1); matcher.joinQueue(4, 1);
     EXPECT_NE(matcher.tryMatch(0), 0); EXPECT_EQ(matcher.tryMatch(1), 0);
     EXPECT_EQ(sessions.getByPlayer(3)->state, SessionState::MATCHING);
@@ -154,4 +154,15 @@ TEST_F(PvpMatch, DisconnectedQueueEntriesCannotCreateUnderfilledRoom) {
     EXPECT_EQ(matcher.tryMatch(1), 0); EXPECT_EQ(rooms.roomCount(), 0);
     login(5); matcher.joinQueue(5, 1);
     EXPECT_NE(matcher.tryMatch(1), 0);
+}
+
+TEST_F(PvpMatch, PveFormsTwoToFourAndLeavesOneWaiting) {
+    for (int id = 1; id <= 5; ++id) { login(id); EXPECT_EQ(matcher.joinQueue(id, 2), 0); }
+    auto rid = matcher.tryMatch(2); ASSERT_NE(rid, 0);
+    EXPECT_EQ(rooms.getRoom(rid)->mode(), ModeId::CoopPve); EXPECT_EQ(rooms.getRoom(rid)->playerCount(), 4);
+    EXPECT_EQ(matcher.tryMatch(2), 0);
+    login(6); matcher.joinQueue(6, 2); rid = matcher.tryMatch(2); ASSERT_NE(rid, 0);
+    EXPECT_EQ(rooms.getRoom(rid)->playerCount(), 2);
+    for (int id = 7; id <= 9; ++id) { login(id); matcher.joinQueue(id, 2); }
+    rid = matcher.tryMatch(2); ASSERT_NE(rid, 0); EXPECT_EQ(rooms.getRoom(rid)->playerCount(), 3);
 }
