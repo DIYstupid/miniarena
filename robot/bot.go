@@ -1,259 +1,400 @@
 package main
 
 import (
-	"encoding/binary"
+	"context"
 	"fmt"
+	"google.golang.org/protobuf/proto"
 	"math"
-	"math/rand"
+	pb "miniarena-robot/gen"
 	"net"
-	"sync/atomic"
+	"sort"
 	"time"
 )
 
+type incoming struct {
+	frame Frame
+	err   error
+}
 type Bot struct {
-	id        int
-	username  string
-	conn      net.Conn
-	reader    FrameReader
-	sessionID uint64
-	playerID  uint64
-	roomID    uint64
-	seq       uint64
-	stopCh    chan struct{}
-	stats     *BotStats
-	latency   *LatencyStats
-	cmdRate   int // commands per second
+	id                                    int
+	c                                     Config
+	stats                                 *Stats
+	conn                                  net.Conn
+	events                                chan incoming
+	stopRead                              func()
+	seq, session, player, room            uint64
+	phase                                 string
+	mode                                  int32
+	entities                              []*pb.PlayerState
+	pending                               map[uint64]time.Time
+	loginStart, lastState, reconnectStart time.Time
+	didReconnect                          bool
+	lastTick                              uint64
+	settled                               map[string]bool
 }
 
-type BotStats struct {
-	LoginOK       atomic.Int64
-	LoginFail     atomic.Int64
-	MatchOK       atomic.Int64
-	MatchFail     atomic.Int64
-	RoomOK        atomic.Int64
-	BattleStart   atomic.Int64
-	MovesSent     atomic.Int64
-	AttacksSent   atomic.Int64
-	SkillsSent    atomic.Int64
-	DeathReceived atomic.Int64
-	EndReceived   atomic.Int64
-}
-
-func NewBot(id int, stats *BotStats, latency *LatencyStats) *Bot {
-	return &Bot{
-		id:       id,
-		username: fmt.Sprintf("bot_%d", id),
-		stopCh:   make(chan struct{}),
-		stats:    stats,
-		latency:  latency,
-		cmdRate:  5, // default
-	}
-}
-
-func (b *Bot) Run(serverAddr string) error {
+func (b *Bot) connect(ctx context.Context) error {
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", serverAddr, 5*time.Second)
+	b.stats.Add("connect_attempts", 1)
+	conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", b.c.Addr)
 	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+		return err
 	}
 	b.conn = conn
-	defer conn.Close()
-
-	b.recordLatency(start, "connect")
-
-	if err := b.doLogin(); err != nil {
-		return fmt.Errorf("login: %w", err)
-	}
-
-	// Login-only mode: stop here
-	if b.cmdRate <= 0 {
-		return nil
-	}
-
-	if err := b.doMatch(); err != nil {
-		return fmt.Errorf("match: %w", err)
-	}
-	// doEnterRoom is not needed: MatchManager.tryMatch auto-adds players to room
-	if err := b.doReady(); err != nil {
-		return fmt.Errorf("ready: %w", err)
-	}
-	if err := b.waitBattleStart(); err != nil {
-		return fmt.Errorf("battle: %w", err)
-	}
-
-	b.battleLoop()
-	return nil
-}
-
-func (b *Bot) recordLatency(start time.Time, phase string) {
-	if b.latency != nil {
-		b.latency.Record(time.Since(start))
-	}
-}
-
-func (b *Bot) doLogin() error {
-	start := time.Now()
-	payload := encodeLoginRequest(b.username, b.username)
-	if err := SendFrame(b.conn, MsgLoginRequest, 0, b.nextSeq(), payload); err != nil {
-		return err
-	}
-	f, err := DiscardUntil(&b.reader, b.conn, MsgLoginResponse)
-	if err != nil {
-		return err
-	}
-	if code := GetErrorCode(f.Payload); code != 0 {
-		b.stats.LoginFail.Add(1)
-		return fmt.Errorf("login error=%d", code)
-	}
-	b.sessionID = GetSessionID(f.Payload)
-	b.playerID = GetPlayerID(f.Payload)
-	b.stats.LoginOK.Add(1)
-	b.recordLatency(start, "login")
-	return nil
-}
-
-func (b *Bot) doMatch() error {
-	payload := []byte{0x08, 0x00}
-	if err := SendFrame(b.conn, MsgMatchStartRequest, 0, b.nextSeq(), payload); err != nil {
-		return err
-	}
-	f, err := DiscardUntil(&b.reader, b.conn, MsgMatchStartResponse)
-	if err != nil {
-		return err
-	}
-	if code := GetErrorCode(f.Payload); code != 0 {
-		b.stats.MatchFail.Add(1)
-		return fmt.Errorf("match error=%d", code)
-	}
-	b.stats.MatchOK.Add(1)
-
-	f2, err := DiscardUntil(&b.reader, b.conn, MsgMatchSuccessNotify)
-	if err != nil {
-		return err
-	}
-	b.roomID = GetRoomID(f2.Payload)
-	// Players are auto-added to the room by MatchManager.tryMatch
-	b.stats.RoomOK.Add(1)
-	return nil
-}
-
-func (b *Bot) doEnterRoom() error {
-	payload := encodeEnterRoomRequest(b.roomID, b.sessionID)
-	if err := SendFrame(b.conn, MsgEnterRoomRequest, 0, b.nextSeq(), payload); err != nil {
-		return err
-	}
-	f, err := DiscardUntil(&b.reader, b.conn, MsgEnterRoomResponse)
-	if err != nil {
-		return fmt.Errorf("enter room: %w", err)
-	}
-	code := GetErrorCode(f.Payload)
-	if code != 0 {
-		b.stats.MatchFail.Add(1)
-		return fmt.Errorf("enter room error=%d", code)
-	}
-	b.stats.RoomOK.Add(1)
-	return nil
-}
-
-func (b *Bot) doReady() error {
-	return SendFrame(b.conn, MsgPlayerReadyRequest, 0, b.nextSeq(), nil)
-}
-
-func (b *Bot) waitBattleStart() error {
-	_, err := DiscardUntil(&b.reader, b.conn, MsgBattleStartNotify)
-	if err != nil {
-		return err
-	}
-	b.stats.BattleStart.Add(1)
-	return nil
-}
-
-func (b *Bot) battleLoop() {
-	if b.cmdRate <= 0 {
-		// Login-only mode: just wait for end or disconnect
+	b.stats.Add("connections_ok", 1)
+	b.stats.Add("live_connections", 1)
+	b.stats.Record("connect", time.Since(start))
+	b.seq = 0
+	ch := make(chan incoming, 32)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	b.events = ch
+	go func() {
+		defer close(done)
 		for {
-			_, err := b.reader.ReadFrame(b.conn)
+			f, err := ReadFrame(conn)
+			if err == nil {
+				b.stats.Add("bytes_received", int64(FrameHeaderSize+len(f.Payload)))
+			}
+			select {
+			case ch <- incoming{f, err}:
+			case <-stop:
+				return
+			}
 			if err != nil {
 				return
 			}
 		}
+	}()
+	b.stopRead = func() {
+		close(stop)
+		conn.Close()
+		<-done
+		b.stats.Add("live_connections", -1)
+		b.stats.Add("connections_closed", 1)
 	}
-
-	interval := time.Second / time.Duration(b.cmdRate)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
+	return nil
+}
+func (b *Bot) send(id uint32, m proto.Message, command bool) error {
+	started := time.Now()
+	data, err := proto.Marshal(m)
+	if err != nil {
+		return err
+	}
+	b.seq++
+	b.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	err = WriteFrame(b.conn, EncodeFrame(id, b.seq, data))
+	if err != nil {
+		return err
+	}
+	b.stats.Add("bytes_sent", int64(18+len(data)))
+	b.stats.Add("frames_sent", 1)
+	if command {
+		b.stats.Add("commands_written", 1)
+		if len(b.pending) >= 4096 {
+			return fmt.Errorf("pending command bound reached")
+		}
+		b.pending[b.seq] = started
+	}
+	return nil
+}
+func (b *Bot) match() error {
+	b.phase = "matching"
+	b.stats.Add("match_requests", 1)
+	return b.send(2001, &pb.MatchStartRequest{Mode: b.mode}, false)
+}
+func (b *Bot) Run(ctx context.Context, loadEnd time.Time) error {
+	b.mode = 1
+	if b.c.Scenario == "pve" || (b.c.Scenario == "mixed" && b.id%8 >= 4) {
+		b.mode = 2
+	}
+	b.settled = map[string]bool{}
+	if err := b.connect(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		if b.stopRead != nil {
+			b.stopRead()
+		}
+		b.stats.Add("commands_censored_shutdown", int64(len(b.pending)))
+	}()
+	b.loginStart = time.Now()
+	b.phase = "login"
+	if err := b.send(1001, &pb.LoginRequest{Username: fmt.Sprintf("%s_%d", b.c.Prefix, b.id), Password: "load-local-only"}, false); err != nil {
+		return err
+	}
+	heartbeat := time.NewTicker(1500 * time.Millisecond)
+	defer heartbeat.Stop()
+	interval := time.Second / time.Duration(b.c.CommandRate)
+	commands := time.NewTicker(interval)
+	defer commands.Stop()
+	lastSlot := time.Now()
+	step := 0
 	for {
+		if !time.Now().Before(loadEnd) && (b.phase == "idle" || b.phase == "lobby") {
+			return nil
+		}
 		select {
-		case <-ticker.C:
-			b.sendRandomCommand()
+		case <-ctx.Done():
+			if b.phase != "idle" && b.phase != "lobby" {
+				b.stats.Add("drain_timeouts", 1)
+			}
+			return nil
+		case <-heartbeat.C:
+			if err := b.send(1101, &pb.HeartbeatRequest{ClientTimeMs: uint64(time.Now().UnixMilli())}, false); err != nil {
+				return err
+			}
+		case t := <-commands.C:
+			slots := max(int64(1), int64(t.Sub(lastSlot)/interval))
+			lastSlot = t
+			if b.phase == "battle" {
+				b.stats.Add("battle_slots_offered", slots)
+				b.stats.Add("scheduler_slots_missed", slots-1)
+				if b.c.Scenario == "reconnect" && !b.didReconnect && time.Since(b.stats.Start) >= b.c.ReconnectAfter {
+					b.didReconnect = true
+					b.reconnectStart = time.Now()
+					b.stats.Add("reconnect_attempts", 1)
+					b.stats.Add("commands_censored_reconnect", int64(len(b.pending)))
+					clear(b.pending)
+					b.stopRead()
+					b.stopRead = nil
+					time.Sleep(50 * time.Millisecond)
+					if err := b.connect(ctx); err != nil {
+						return err
+					}
+					b.phase = "reconnecting"
+					b.lastTick = 0
+					if err := b.send(5001, &pb.ReconnectRequest{SessionId: b.session, PlayerId: b.player, RoomId: b.room}, false); err != nil {
+						return err
+					}
+					continue
+				}
+				step++
+				if err := b.command(step); err != nil {
+					return err
+				}
+			}
+			now := time.Now()
+			for seq, sent := range b.pending {
+				if now.Sub(sent) > 5*time.Second {
+					delete(b.pending, seq)
+					b.stats.Add("commands_expired", 1)
+				}
+			}
+		case event := <-b.events:
+			if event.err != nil {
+				return event.err
+			}
+			if err := b.handle(event.frame, loadEnd); err != nil {
+				return err
+			}
 		}
 	}
 }
-
-func (b *Bot) sendRandomCommand() {
-	r := rand.Intn(100)
-	switch {
-	case r < 80:
-		dx := rand.Float32()*2 - 1
-		dy := rand.Float32()*2 - 1
-		payload := encodeMoveRequest(dx, dy)
-		SendFrame(b.conn, MsgPlayerMoveRequest, 0, b.nextSeq(), payload)
-		b.stats.MovesSent.Add(1)
-	case r < 90:
-		payload := encodeAttackRequest(2)
-		SendFrame(b.conn, MsgPlayerAttackRequest, 0, b.nextSeq(), payload)
-		b.stats.AttacksSent.Add(1)
-	default:
-		skillID := int32(rand.Intn(3) + 1)
-		payload := encodeSkillRequest(skillID, 2)
-		SendFrame(b.conn, MsgPlayerSkillRequest, 0, b.nextSeq(), payload)
-		b.stats.SkillsSent.Add(1)
+func decode(f Frame, m proto.Message) error { return proto.Unmarshal(f.Payload, m) }
+func (b *Bot) handle(f Frame, loadEnd time.Time) error {
+	switch f.ID {
+	case 1002:
+		var m pb.LoginResponse
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		if m.ErrorCode != 0 {
+			b.stats.Add("login_rejected", 1)
+			return fmt.Errorf("login rejected %d", m.ErrorCode)
+		}
+		b.session = m.SessionId
+		b.player = m.PlayerId
+		b.stats.Add("login_ok", 1)
+		b.stats.Record("login", time.Since(b.loginStart))
+		b.phase = "idle"
+		if b.c.Scenario != "idle" && time.Now().Before(loadEnd) {
+			return b.match()
+		}
+	case 2002:
+		var m pb.MatchStartResponse
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		if m.ErrorCode != 0 {
+			b.stats.Add("match_rejected", 1)
+			return fmt.Errorf("match rejected %d", m.ErrorCode)
+		}
+	case 2004:
+		var m pb.MatchSuccessNotify
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		if m.Mode != b.mode {
+			return b.invariant("wrong match mode")
+		}
+		b.room = m.RoomId
+		b.phase = "room"
+		b.stats.Add("matched_players", 1)
+		return b.send(3001, &pb.EnterRoomRequest{RoomId: b.room, SessionId: b.session}, false)
+	case 3002:
+		var m pb.EnterRoomResponse
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		if m.ErrorCode != 0 {
+			return fmt.Errorf("enter rejected %d", m.ErrorCode)
+		}
+		return b.send(3003, &pb.PlayerReadyRequest{}, false)
+	case 3004:
+		var m pb.BattleStartNotify
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		if m.RoomId != b.room {
+			return b.invariant("battle room mismatch")
+		}
+		b.phase = "battle"
+		b.lastTick = 0
+		b.stats.Add("battle_starts", 1)
+	case 4004:
+		var m pb.BattleStateNotify
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		return b.state(m.RoomId, m.Tick, m.Players, false)
+	case 5003:
+		var m pb.BattleSnapshotNotify
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		b.stats.Add("reconnect_snapshots", 1)
+		b.stats.Record("reconnect_snapshot", time.Since(b.reconnectStart))
+		b.phase = "battle"
+		return b.state(m.RoomId, m.CurrentTick, m.Players, true)
+	case 5002:
+		var m pb.ReconnectResponse
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		if m.ErrorCode != 0 {
+			return fmt.Errorf("reconnect rejected %d", m.ErrorCode)
+		}
+		if m.State == "lobby" {
+			b.phase = "lobby"
+			if time.Now().Before(loadEnd) {
+				return b.match()
+			}
+		} else if m.State == "settlement" {
+			b.phase = "settlement"
+		} else if m.State != "battle" {
+			return b.invariant("unexpected reconnect state")
+		}
+	case 6001:
+		b.phase = "settlement"
+	case 6002:
+		var m pb.BattleSettlementNotify
+		if err := decode(f, &m); err != nil {
+			return err
+		}
+		if m.PlayerId != b.player || m.MatchId == "" || b.settled[m.MatchId] {
+			return b.invariant("wrong or duplicate settlement")
+		}
+		// Only retain the last ID; duplicates are ordered on a single TCP stream.
+		clear(b.settled)
+		b.settled[m.MatchId] = true
+		b.stats.Add("settlements_received", 1)
+		b.stats.Add("damage_dealt", int64(m.DamageDealt))
+		if m.Won {
+			b.stats.Add("wins_received", 1)
+		}
+		if !b.lastState.IsZero() {
+			b.stats.Record("last_state_to_settlement", time.Since(b.lastState))
+		}
+		b.stats.Add("commands_censored_settlement", int64(len(b.pending)))
+		clear(b.pending)
+		b.phase = "lobby"
+		b.entities = nil
+		if time.Now().Before(loadEnd) {
+			return b.match()
+		}
 	}
+	return nil
 }
-
-func (b *Bot) nextSeq() uint64 {
-	b.seq++
-	return b.seq
+func (b *Bot) invariant(message string) error {
+	b.stats.Add("invariant_failures", 1)
+	return fmt.Errorf("invariant: %s", message)
 }
-
-func encodeLoginRequest(username, password string) []byte {
-	buf := make([]byte, 0, 128)
-	buf = append(buf, 0x0a, byte(len(username)))
-	buf = append(buf, []byte(username)...)
-	buf = append(buf, 0x12, byte(len(password)))
-	buf = append(buf, []byte(password)...)
-	return buf
+func (b *Bot) state(room, tick uint64, entities []*pb.PlayerState, snapshot bool) error {
+	if room != b.room {
+		return b.invariant("cross-room state")
+	}
+	if !snapshot && tick <= b.lastTick {
+		return b.invariant("non-increasing tick")
+	}
+	b.lastTick = tick
+	b.entities = entities
+	b.lastState = time.Now()
+	b.stats.Add("states_received", 1)
+	for _, p := range entities {
+		if p.EntityId == b.player {
+			if !p.Alive {
+				b.stats.Add("commands_censored_death", int64(len(b.pending)))
+				clear(b.pending)
+				return nil
+			}
+			for seq, sent := range b.pending {
+				if seq <= p.InputSequence {
+					b.stats.Record("command_to_watermark", time.Since(sent))
+					b.stats.Add("commands_observed", 1)
+					delete(b.pending, seq)
+				}
+			}
+		}
+	}
+	return nil
 }
-
-func encodeEnterRoomRequest(roomID, sessionID uint64) []byte {
-	var buf []byte
-	buf = append(buf, 0x08)
-	buf = encodeVarint(buf, roomID)
-	buf = append(buf, 0x10)
-	buf = encodeVarint(buf, sessionID)
-	return buf
-}
-
-func encodeMoveRequest(dirX, dirY float32) []byte {
-	buf := make([]byte, 10)
-	buf[0] = 0x0d
-	binary.LittleEndian.PutUint32(buf[1:5], math.Float32bits(dirX))
-	buf[5] = 0x15
-	binary.LittleEndian.PutUint32(buf[6:10], math.Float32bits(dirY))
-	return buf
-}
-
-func encodeAttackRequest(targetID uint64) []byte {
-	var buf []byte
-	buf = append(buf, 0x08)
-	return encodeVarint(buf, targetID)
-}
-
-func encodeSkillRequest(skillID int32, targetID uint64) []byte {
-	var buf []byte
-	buf = append(buf, 0x08)
-	buf = encodeVarint(buf, uint64(skillID))
-	buf = append(buf, 0x10)
-	return encodeVarint(buf, targetID)
+func (b *Bot) command(step int) error {
+	var me *pb.PlayerState
+	for _, p := range b.entities {
+		if p.EntityId == b.player {
+			me = p
+			break
+		}
+	}
+	if me == nil || !me.Alive {
+		b.stats.Add("slots_without_live_player", 1)
+		return nil
+	}
+	targets := []*pb.PlayerState{}
+	for _, p := range b.entities {
+		if p.Alive && p.TeamId != me.TeamId && p.EntityId != b.player {
+			targets = append(targets, p)
+		}
+	}
+	sort.Slice(targets, func(i, j int) bool {
+		a, z := targets[i], targets[j]
+		da := math.Hypot(float64(a.PositionX-me.PositionX), float64(a.PositionY-me.PositionY))
+		dz := math.Hypot(float64(z.PositionX-me.PositionX), float64(z.PositionY-me.PositionY))
+		if da == dz {
+			return a.EntityId < z.EntityId
+		}
+		return da < dz
+	})
+	dx, dy := -me.PositionX, -me.PositionY
+	if len(targets) > 0 {
+		target := targets[0]
+		dx = target.PositionX - me.PositionX
+		dy = target.PositionY - me.PositionY
+		choice := (step + b.id) % 5
+		if choice == 3 {
+			b.stats.Add("commands_attempted", 1)
+			return b.send(4002, &pb.PlayerAttackRequest{TargetId: target.EntityId}, true)
+		}
+		if choice == 4 {
+			b.stats.Add("commands_attempted", 1)
+			return b.send(4003, &pb.PlayerSkillRequest{SkillId: int32(step%3 + 1), TargetId: target.EntityId, TargetX: target.PositionX, TargetY: target.PositionY}, true)
+		}
+		if math.Hypot(float64(dx), float64(dy)) < 40 {
+			dx = 0
+			dy = 0
+		}
+	}
+	b.stats.Add("commands_attempted", 1)
+	return b.send(4001, &pb.PlayerMoveRequest{DirectionX: dx, DirectionY: dy}, true)
 }

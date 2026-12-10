@@ -51,6 +51,9 @@ public:
         Broadcaster* bc,
         AoiGrid* aoi);
 
+    [[nodiscard]] uint64_t lastSequence(PlayerId player) const {
+        auto it = last_seq_.find(player); return it == last_seq_.end() ? 0 : it->second;
+    }
     void resetSequence(PlayerId player) { last_seq_.erase(player); }
 
 private:

@@ -4,6 +4,9 @@
 
 #include <spdlog/spdlog.h>
 #include <chrono>
+#include <fstream>
+#include <filesystem>
+#include <cstdlib>
 
 namespace miniarena {
 
@@ -24,7 +27,14 @@ void LogicWorker::start() {
 void LogicWorker::run() {
     spdlog::info("LogicWorker {}: starting", id_);
 
-    auto last_tick = std::chrono::steady_clock::now();
+    std::ofstream metrics;
+    if (const char* directory = std::getenv("MINIARENA_METRICS_DIR")) {
+        metrics.open(std::filesystem::path(directory) / ("worker-" + std::to_string(id_) + ".csv"));
+        if (metrics) metrics << "unix_us,wall_us,interval_us,compute_us,lateness_us,rooms,humans,npcs,commands,queued,broadcasts,payload_bytes\n";
+        else spdlog::error("Cannot open worker metrics in {}", directory);
+    }
+    const auto origin = std::chrono::steady_clock::now();
+    auto last_tick = origin;
 
     while (running_) {
         drainPendingOps();
@@ -37,8 +47,17 @@ void LogicWorker::run() {
             auto t0 = std::chrono::steady_clock::now();
             tick();
             auto t1 = std::chrono::steady_clock::now();
+            const auto interval = std::chrono::duration_cast<std::chrono::microseconds>(now - last_tick).count();
             last_tick = now;
             int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            if (metrics) {
+                metrics << std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count() << ','
+                        << std::chrono::duration_cast<std::chrono::microseconds>(now - origin).count() << ','
+                        << interval << ',' << us << ',' << std::max<int64_t>(0, interval - 50000) << ','
+                        << metric_rooms_ << ',' << metric_humans_ << ',' << metric_npcs_ << ','
+                        << metric_commands_ << ',' << cmd_queue_.size() << ',' << metric_broadcasts_ << ',' << metric_bytes_ << '\n';
+                if (tick_count_ % 200 == 0) metrics.flush();
+            }
             tick_durations_.push_back(us);
             if (++tick_count_ % 200 == 0) {
                 auto cp = tick_durations_;
@@ -233,9 +252,10 @@ void LogicWorker::setSendCallback(SendCallback cb) {
 }
 
 void LogicWorker::tick() {
+    metric_rooms_=metric_humans_=metric_npcs_=metric_commands_=metric_broadcasts_=metric_bytes_=0;
     // Route once, rather than scanning every worker command in every room.
     std::unordered_map<RoomId, std::vector<Command>> by_room;
-    for (auto& cmd : cmd_queue_.drain()) by_room[cmd.room_id].push_back(std::move(cmd));
+    for (auto& cmd : cmd_queue_.drain()) { ++metric_commands_; by_room[cmd.room_id].push_back(std::move(cmd)); }
     struct Outbound { PlayerId recipient; RoomId room; uint64_t epoch; uint32_t message; std::string payload; };
     std::vector<Outbound> outbound;
     std::vector<BattleResult> finished;
@@ -243,6 +263,11 @@ void LogicWorker::tick() {
         std::unique_lock<std::shared_mutex> lock(rooms_mtx_);
         for (auto& [room_id, rs] : rooms_) {
             if (rs.finished) continue;
+            ++metric_rooms_;
+            for (const auto& [id,e] : rs.players) {
+                if (e.kind == EntityKind::Player) ++metric_humans_;
+                else if (e.alive) ++metric_npcs_;
+            }
             auto now = std::chrono::steady_clock::now();
             for (auto it = rs.disconnected.begin(); it != rs.disconnected.end(); ++it) {
                 if (now - it->second > std::chrono::seconds(30)) {
@@ -299,6 +324,7 @@ void LogicWorker::tick() {
                     auto* ps = state.add_players();
                     ps->set_player_id(bp.kind == EntityKind::Player ? bp.id : 0);
                     ps->set_entity_id(bp.id); ps->set_entity_kind(static_cast<int>(bp.kind));
+                    ps->set_input_sequence(rs.engine.lastSequence(bp.id));
                     ps->set_position_x(bp.pos_x);
                     ps->set_position_y(bp.pos_y);
                     ps->set_direction_x(bp.dir_x);
@@ -315,6 +341,8 @@ void LogicWorker::tick() {
         }
     }
     // Snapshot readers and callbacks may now safely acquire rooms_mtx_.
+    metric_broadcasts_ = outbound.size();
+    for (const auto& msg : outbound) metric_bytes_ += msg.payload.size();
     if (send_cb_) for (const auto& msg : outbound)
         send_cb_(msg.recipient, msg.room, msg.epoch, msg.message, msg.payload);
     if (finish_cb_) for (auto& result : finished) finish_cb_(std::move(result));
@@ -341,6 +369,7 @@ std::string LogicWorker::getSnapshot(RoomId room_id) const {
         auto* ps = snap.add_players();
         ps->set_player_id(bp.kind == EntityKind::Player ? bp.id : 0);
         ps->set_entity_id(bp.id); ps->set_entity_kind(static_cast<int>(bp.kind));
+        ps->set_input_sequence(rs.engine.lastSequence(bp.id));
         ps->set_position_x(bp.pos_x);
         ps->set_position_y(bp.pos_y);
         ps->set_direction_x(bp.dir_x);

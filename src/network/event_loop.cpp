@@ -191,6 +191,7 @@ void EventLoop::runLoop() {
     spdlog::info("EventLoop: starting");
 
     epoll_event events[kMaxEvents];
+    auto last_timer_tick = Clock::now();
 
     while (running_) {
         int n = epoll_wait(epfd_, events, kMaxEvents,
@@ -201,6 +202,13 @@ void EventLoop::runLoop() {
             break;
         }
 
+        // epoll wakeups are work notifications, not 10ms clock ticks. Advance
+        // elapsed time before adding/refreshing timers for this batch of events.
+        const auto timer_now = Clock::now();
+        while (timer_now - last_timer_tick >= Milliseconds(TimerWheel::kTickMs)) {
+            last_timer_tick += Milliseconds(TimerWheel::kTickMs);
+            timer_wheel_.tick();
+        }
         drainPending();
         drainPendingWrites();
         handleEvents(events, n);
@@ -287,9 +295,6 @@ void EventLoop::checkTimeouts(uint64_t now_ms) {
 }
 
 void EventLoop::cleanupClosed() {
-    // timer_wheel_.tick() fires expired callbacks and returns expired IDs
-    timer_wheel_.tick();
-
     // Remove connections in CLOSED state with no pending writes
     for (auto it = conns_.begin(); it != conns_.end(); ) {
         auto& conn = it->second;

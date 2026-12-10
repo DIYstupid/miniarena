@@ -71,19 +71,19 @@ std::vector<ConnectionId> TimerWheel::tick() {
     // Advance the clock
     current_slot_ = (current_slot_ + 1) % kSlots;
 
-    // Collect all expired entries in current slot
+    // Detach the expired batch and its index before invoking user code. A
+    // callback may remove/rearm its own ID (EventLoop closes its connection).
+    // It must not invalidate this iteration or erase the newly armed timer.
+    std::vector<Entry> due;
+    due.swap(slots_[current_slot_]);
+    entries_ -= due.size();
+    for (const auto& entry : due) id_to_slot_.erase(entry.id);
     std::vector<ConnectionId> expired;
-    auto& bucket = slots_[current_slot_];
-    for (auto& entry : bucket) {
+    expired.reserve(due.size());
+    for (auto& entry : due) {
         expired.push_back(entry.id);
-        if (entry.callback) {
-            entry.callback(entry.id);
-        }
-        id_to_slot_.erase(entry.id);
+        if (entry.callback) entry.callback(entry.id);
     }
-
-    entries_ -= bucket.size();
-    bucket.clear();
 
     return expired;
 }

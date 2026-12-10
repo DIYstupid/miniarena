@@ -1,167 +1,132 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"math"
+	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
-type Controller struct {
-	serverAddr  string
-	botCount    int
-	connectRate int
-	commandRate int
-
-	stats    BotStats
-	global   GlobalStats
-	latencies LatencyStats
+type Histogram struct {
+	Bins  [10002]uint64
+	Count uint64
+	MaxUS int64
 }
 
-type GlobalStats struct {
-	Connected    atomic.Int64
-	Disconnected atomic.Int64
-	Errors       atomic.Int64
-	startTime    time.Time
+func (h *Histogram) Record(d time.Duration) {
+	us := max(int64(0), d.Microseconds())
+	bucket := min(int64(10001), (us+999)/1000)
+	h.Bins[bucket]++
+	h.Count++
+	h.MaxUS = max(h.MaxUS, us)
 }
-
-type LatencyStats struct {
-	mu    sync.Mutex
-	diffs []time.Duration
-}
-
-func (l *LatencyStats) Record(d time.Duration) {
-	l.mu.Lock()
-	l.diffs = append(l.diffs, d)
-	l.mu.Unlock()
-}
-
-func (l *LatencyStats) Percentile(p float64) time.Duration {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.diffs) == 0 {
-		return 0
+func (h *Histogram) Percentile(q float64) any {
+	if h.Count == 0 {
+		return nil
 	}
-	idx := int(float64(len(l.diffs)) * p)
-	if idx >= len(l.diffs) {
-		idx = len(l.diffs) - 1
-	}
-	return l.diffs[idx]
-}
-
-func (l *LatencyStats) Count() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.diffs)
-}
-
-func NewController(serverAddr string, botCount, connectRate, commandRate int) *Controller {
-	return &Controller{
-		serverAddr:  serverAddr,
-		botCount:    botCount,
-		connectRate: connectRate,
-		commandRate: commandRate,
-		stats:       BotStats{},
-	}
-}
-
-func (c *Controller) Run(duration time.Duration) {
-	c.global.startTime = time.Now()
-
-	var wg sync.WaitGroup
-	delay := time.Second / time.Duration(c.connectRate)
-
-	fmt.Printf("=== MiniArena Robot Controller ===\n")
-	fmt.Printf("Server:  %s\n", c.serverAddr)
-	fmt.Printf("Bots:    %d\n", c.botCount)
-	fmt.Printf("Rate:    %d conn/s, %d cmd/s/bot\n", c.connectRate, c.commandRate)
-	fmt.Printf("Time:    %v\n\n", duration)
-
-	var liveCount atomic.Int64
-
-	for i := range c.botCount {
-		wg.Add(1)
-		bot := NewBot(i+1, &c.stats, &c.latencies)
-		bot.cmdRate = c.commandRate
-		c.global.Connected.Add(1)
-		liveCount.Add(1)
-
-		go func() {
-			defer wg.Done()
-			defer c.global.Disconnected.Add(1)
-			defer liveCount.Add(-1)
-
-			if err := bot.Run(c.serverAddr); err != nil {
-				c.global.Errors.Add(1)
+	rank := uint64(math.Ceil(q * float64(h.Count)))
+	var n uint64
+	for i, c := range h.Bins {
+		n += c
+		if n >= rank {
+			if i == 10001 {
+				return ">10000"
 			}
-		}()
-
-		time.Sleep(delay)
-	}
-
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	for {
-		select {
-		case <-ticker.C:
-			elapsed := time.Since(c.global.startTime)
-			fmt.Printf("[%v] live=%d login=%d match=%d battle=%d moves=%d\n",
-				elapsed.Round(time.Second), liveCount.Load(),
-				c.stats.LoginOK.Load(), c.stats.MatchOK.Load(),
-				c.stats.BattleStart.Load(), c.stats.MovesSent.Load())
-		case <-done:
-			c.PrintReport()
-			return
-		case <-timer.C:
-			c.PrintReport()
-			return
+			return i
 		}
 	}
+	return nil
+}
+func (h *Histogram) Report() map[string]any {
+	bins := map[int]uint64{}
+	for i, n := range h.Bins {
+		if n > 0 {
+			bins[i] = n
+		}
+	}
+	return map[string]any{"count": h.Count, "p50_ms_upper": h.Percentile(.5), "p95_ms_upper": h.Percentile(.95), "p99_ms_upper": h.Percentile(.99), "max_ms": float64(h.MaxUS) / 1000, "bins_ms_upper": bins}
 }
 
-func (c *Controller) PrintReport() {
-	elapsed := time.Since(c.global.startTime)
+type Stats struct {
+	mu                  sync.Mutex
+	Counters            map[string]int64
+	Histograms          map[string]*Histogram
+	Errors              []string
+	Start, MeasuredFrom time.Time
+}
 
-	fmt.Printf("\n=== Pressure Test Report ===\n")
-	fmt.Printf("Duration:     %v\n", elapsed.Round(time.Second))
-	fmt.Printf("Connected:    %d\n", c.global.Connected.Load())
-	fmt.Printf("Disconnected: %d\n", c.global.Disconnected.Load())
-	fmt.Printf("Errors:       %d\n", c.global.Errors.Load())
-	fmt.Printf("\n--- Flow ---\n")
-	fmt.Printf("Login OK:     %d\n", c.stats.LoginOK.Load())
-	fmt.Printf("Login Fail:   %d\n", c.stats.LoginFail.Load())
-	fmt.Printf("Match OK:     %d\n", c.stats.MatchOK.Load())
-	fmt.Printf("Match Fail:   %d\n", c.stats.MatchFail.Load())
-	fmt.Printf("Room OK:      %d\n", c.stats.RoomOK.Load())
-	fmt.Printf("Battle Start: %d\n", c.stats.BattleStart.Load())
-	fmt.Printf("\n--- Combat ---\n")
-	fmt.Printf("Moves Sent:   %d\n", c.stats.MovesSent.Load())
-	fmt.Printf("Attacks Sent: %d\n", c.stats.AttacksSent.Load())
-	fmt.Printf("Skills Sent:  %d\n", c.stats.SkillsSent.Load())
-	fmt.Printf("Deaths:       %d\n", c.stats.DeathReceived.Load())
-	fmt.Printf("End Received: %d\n", c.stats.EndReceived.Load())
-	fmt.Printf("\n--- Latency ---\n")
-	fmt.Printf("Samples:      %d\n", c.latencies.Count())
-	if c.latencies.Count() > 0 {
-		fmt.Printf("P50:          %v\n", c.latencies.Percentile(0.50))
-		fmt.Printf("P95:          %v\n", c.latencies.Percentile(0.95))
-		fmt.Printf("P99:          %v\n", c.latencies.Percentile(0.99))
+func NewStats(warmup time.Duration) *Stats {
+	now := time.Now()
+	return &Stats{Counters: map[string]int64{}, Histograms: map[string]*Histogram{}, Start: now, MeasuredFrom: now.Add(warmup)}
+}
+func (s *Stats) Add(k string, n int64) { s.mu.Lock(); s.Counters[k] += n; s.mu.Unlock() }
+func (s *Stats) Record(k string, d time.Duration) {
+	if k != "connect" && k != "login" && time.Now().Before(s.MeasuredFrom) {
+		return
 	}
-	fmt.Printf("\n--- Rates ---\n")
-	sec := elapsed.Seconds()
-	if sec > 0 {
-		fmt.Printf("Login/s:      %.1f\n", float64(c.stats.LoginOK.Load())/sec)
-		fmt.Printf("Match/s:      %.1f\n", float64(c.stats.MatchOK.Load())/sec)
-		fmt.Printf("Moves/s:      %.1f\n", float64(c.stats.MovesSent.Load())/sec)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	h := s.Histograms[k]
+	if h == nil {
+		h = &Histogram{}
+		s.Histograms[k] = h
 	}
+	h.Record(d)
+}
+func (s *Stats) Fail(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Counters["errors"]++
+	if len(s.Errors) < 20 {
+		s.Errors = append(s.Errors, err.Error())
+	}
+}
+func (s *Stats) Save(path string, c Config) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hs := map[string]any{}
+	for k, h := range s.Histograms {
+		hs[k] = h.Report()
+	}
+	data, err := json.MarshalIndent(map[string]any{"schema": 1, "config": c, "elapsed_seconds": time.Since(s.Start).Seconds(), "counters": s.Counters, "latencies": hs, "error_samples": s.Errors, "latency_scope": "connect/login include ramp; other histograms exclude initial warmup; all counters include ramp and drain"}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0644)
+}
+func Run(c Config) (*Stats, error) {
+	stats := NewStats(c.Warmup)
+	loadEnd := stats.Start.Add(c.Duration)
+	ctx, cancel := context.WithDeadline(context.Background(), loadEnd.Add(c.Drain))
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < c.Bots; i++ {
+		due := stats.Start.Add(time.Duration(float64(time.Second) * float64(i) / float64(c.ConnectRate)))
+		if !due.Before(loadEnd) {
+			stats.Add("not_launched", int64(c.Bots-i))
+			break
+		}
+		if wait := time.Until(due); wait > 0 {
+			time.Sleep(wait)
+		}
+		stats.Add("bots_launched", 1)
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			b := Bot{id: id, c: c, stats: stats, pending: map[uint64]time.Time{}}
+			if err := b.Run(ctx, loadEnd); err != nil {
+				if ctx.Err() == nil {
+					stats.Fail(fmt.Errorf("bot %d: %w", id, err))
+				} else {
+					stats.Add("drain_timeouts", 1)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	err := stats.Save(c.Output, c)
+	return stats, err
 }

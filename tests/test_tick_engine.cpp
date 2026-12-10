@@ -268,3 +268,17 @@ TEST_F(TickEngineTest, InvalidSkillCoordinatesDoNotConsumeSequenceOrCooldown) {
     engine_.processTick(players_, {skill}, nullptr, nullptr);
     EXPECT_LT(players_[2].hp, 1000);
 }
+
+TEST(TickWatermark, TracksConsideredInputsAndResetsForReconnect) {
+    miniarena::TickEngine engine;
+    std::unordered_map<miniarena::PlayerId, miniarena::BattlePlayer> players;
+    players[1].id = 1;
+    miniarena::Command move{miniarena::CommandType::MOVE, 1}; move.sequence = 7; move.move_dir_x = 1;
+    engine.processTick(players, {move}, nullptr, nullptr);
+    EXPECT_EQ(engine.lastSequence(1), 7);
+    move.sequence = 6; engine.processTick(players, {move}, nullptr, nullptr);
+    EXPECT_EQ(engine.lastSequence(1), 7);
+    move.sequence = 8; move.move_dir_x = std::numeric_limits<float>::infinity();
+    engine.processTick(players, {move}, nullptr, nullptr); EXPECT_EQ(engine.lastSequence(1), 7);
+    engine.resetSequence(1); EXPECT_EQ(engine.lastSequence(1), 0);
+}

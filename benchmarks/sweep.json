@@ -1,0 +1,38 @@
+{
+  "repetitions": 1,
+  "warmup_seconds": 10,
+  "drain_seconds": 20,
+  "battle_ticks": 160,
+  "budgets": {
+    "command_p99_ms": 150,
+    "tick_compute_p99_us": 25000,
+    "tick_interval_p99_us": 60000,
+    "errors": 0
+  },
+  "cases": [
+    {
+      "name": "mixed-256",
+      "scenario": "mixed",
+      "bots": 256,
+      "rate": 256,
+      "commands": 20,
+      "duration_seconds": 30
+    },
+    {
+      "name": "mixed-1024",
+      "scenario": "mixed",
+      "bots": 1024,
+      "rate": 512,
+      "commands": 20,
+      "duration_seconds": 30
+    },
+    {
+      "name": "mixed-4096",
+      "scenario": "mixed",
+      "bots": 4096,
+      "rate": 512,
+      "commands": 20,
+      "duration_seconds": 30
+    }
+  ]
+}

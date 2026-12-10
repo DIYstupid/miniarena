@@ -267,3 +267,33 @@ TEST_F(EventLoopTest, ConcurrentProducersPreservePerProducerOrder) {
     }
     for (auto count : next) EXPECT_EQ(count, 128);
 }
+
+TEST_F(EventLoopTest, BusyWakeupsDoNotAccelerateHeartbeatClock) {
+    loop_->setTimeout(5000);
+    loop_->setHeartbeatInterval(1000);
+    auto [quiet_server, quiet_client] = makePair();
+    auto [busy_server, busy_client] = makePair();
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(quiet_server)));
+    loop_->addConnection(std::make_unique<Connection>(2, std::move(busy_server)));
+    loop_->drainPending();
+    loop_->start();
+    const auto start = Clock::now();
+    for (int i=0; i<220; ++i) {
+        loop_->sendToConnection(2, "x");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    loop_->stop();
+    ASSERT_LT(Clock::now()-start, std::chrono::milliseconds(900));
+    EXPECT_EQ(loop_->connectionCount(), 2) << "Event wakeups must not advance 10ms each";
+}
+TEST_F(EventLoopTest, HeartbeatStillExpiresAfterWallClockDeadline) {
+    loop_->setTimeout(5000); loop_->setHeartbeatInterval(50);
+    auto [server, client] = makePair();
+    loop_->addConnection(std::make_unique<Connection>(1, std::move(server)));
+    std::promise<void> expired; auto ready = expired.get_future();
+    loop_->setDisconnectCallback([&](ConnectionId) { expired.set_value(); });
+    const auto start = Clock::now(); loop_->start();
+    auto status = ready.wait_for(std::chrono::seconds(1)); loop_->stop();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_GE(Clock::now()-start, std::chrono::milliseconds(40));
+}

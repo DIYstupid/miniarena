@@ -7,68 +7,63 @@ import (
 	"time"
 )
 
-func main() {
-	serverAddr := flag.String("addr", "127.0.0.1:9000", "server address")
-	testName := flag.String("test", "", "test name: conn, battle, throughput, stability")
-	botCount := flag.Int("bots", 100, "number of bots (manual mode)")
-	connectRate := flag.Int("rate", 50, "connections per second (manual mode)")
-	durationSec := flag.Int("duration", 30, "test duration in seconds (manual mode)")
-	flag.Parse()
+type Config struct {
+	Addr, Scenario, Prefix, Output          string
+	Bots, ConnectRate, CommandRate          int
+	Duration, Warmup, Drain, ReconnectAfter time.Duration
+}
 
-	// Manual mode: if -test is empty, use direct params
-	if *testName == "" {
-		ctrl := NewController(*serverAddr, *botCount, *connectRate, 5)
-		ctrl.Run(time.Duration(*durationSec) * time.Second)
-		return
+func (c Config) Validate() error {
+	if c.Bots < 1 || c.Bots > 100000 || c.ConnectRate < 1 || c.ConnectRate > 100000 || c.CommandRate < 1 || c.CommandRate > 60 || c.Duration <= 0 || c.Warmup < 0 || c.Warmup >= c.Duration || c.Drain <= 0 {
+		return fmt.Errorf("invalid workload bounds")
 	}
-
-	switch *testName {
-	case "conn":
-		runConnTest(*serverAddr)
-	case "battle":
-		runBattleTest(*serverAddr)
-	case "throughput":
-		runThroughputTest(*serverAddr)
-	case "stability":
-		runStabilityTest(*serverAddr)
+	switch c.Scenario {
+	case "idle":
+	case "pvp", "reconnect":
+		if c.Bots%4 != 0 {
+			return fmt.Errorf("PvP needs a multiple of four bots")
+		}
+	case "pve":
+		if c.Bots%2 != 0 {
+			return fmt.Errorf("PvE needs an even bot count")
+		}
+	case "mixed":
+		if c.Bots%8 != 0 {
+			return fmt.Errorf("mixed requires a multiple of eight bots")
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown test: %s\n", *testName)
+		return fmt.Errorf("scenario must be idle/pvp/pve/mixed/reconnect")
+	}
+	if len(c.Prefix) > 32 || c.Prefix == "" {
+		return fmt.Errorf("prefix must contain 1-32 bytes")
+	}
+	return nil
+}
+func main() {
+	c := Config{}
+	flag.StringVar(&c.Addr, "addr", "127.0.0.1:9000", "TCP server")
+	flag.StringVar(&c.Scenario, "scenario", "pve", "idle/pvp/pve/mixed/reconnect")
+	flag.StringVar(&c.Prefix, "prefix", fmt.Sprintf("load_%d", time.Now().UnixNano()), "unique account prefix")
+	flag.StringVar(&c.Output, "output", "robot.json", "JSON report")
+	flag.IntVar(&c.Bots, "bots", 32, "concurrent clients")
+	flag.IntVar(&c.ConnectRate, "rate", 32, "offered dial starts per second")
+	flag.IntVar(&c.CommandRate, "commands", 20, "battle command slots per second per bot")
+	flag.DurationVar(&c.Duration, "duration", 30*time.Second, "load duration including ramp")
+	flag.DurationVar(&c.Warmup, "warmup", 5*time.Second, "exclude initial interval from combat latency histograms")
+	flag.DurationVar(&c.Drain, "drain", 15*time.Second, "finish current battles after load ends")
+	flag.DurationVar(&c.ReconnectAfter, "reconnect-after", 5*time.Second, "one forced reconnect per bot after this load time")
+	flag.Parse()
+	if err := c.Validate(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	stats, err := Run(c)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-}
-
-func runConnTest(addr string) {
-	stages := []struct {
-		count int
-		rate  int
-		label string
-	}{
-		{500, 100, "500 conn / 100/s"},
-		{1000, 200, "1000 conn / 200/s"},
-		{2000, 300, "2000 conn / 300/s"},
+	fmt.Printf("wrote %s: %v\n", c.Output, stats.Counters)
+	if stats.Counters["errors"] > 0 || stats.Counters["invariant_failures"] > 0 || stats.Counters["drain_timeouts"] > 0 {
+		os.Exit(1)
 	}
-
-	for _, s := range stages {
-		fmt.Printf("\n--- %s ---\n", s.label)
-		ctrl := NewController(addr, s.count, s.rate, 0)
-		ctrl.Run(5 * time.Second)
-	}
-}
-
-func runBattleTest(addr string) {
-	fmt.Println("\n=== Battle Test: 100 bots, 10/room ===")
-	ctrl := NewController(addr, 100, 50, 5)
-	ctrl.Run(30 * time.Second)
-}
-
-func runThroughputTest(addr string) {
-	fmt.Println("\n=== Throughput Test: 50 bots, 10 ops/s ===")
-	ctrl := NewController(addr, 50, 25, 10)
-	ctrl.Run(20 * time.Second)
-}
-
-func runStabilityTest(addr string) {
-	fmt.Println("\n=== Stability Test: 100 bots, 2 min ===")
-	ctrl := NewController(addr, 100, 30, 3)
-	ctrl.Run(120 * time.Second)
 }

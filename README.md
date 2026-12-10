@@ -4,7 +4,7 @@
 
 一个面向游戏服务器岗位的个人项目。模拟多人实时竞技游戏的核心链路：长连接管理 → 登录/匹配 → Tick 驱动战斗 → 状态广播 → 断线重连 → 自动化压测。
 
-## 当前分支进度（2026-12-09）
+## 当前分支进度（2026-12-10）
 
 `improve/server-baseline` 已实现服务器端 2v2 PvP：匹配请求 `mode=1`，
 四人两队、禁止友伤、死亡 3 秒后复活、10 次击杀目标和时间上限判胜负。
@@ -16,7 +16,8 @@
 MySQL 事务幂等结算。当前验证为 **19 项本地 CTest、7 个隔离 MySQL 用例**，
 阶段 8 的 PvE/PvP/结算/重连套件通过 ASan 和 TSan。阶段 9 新增 **6 项网关测试**，
 并跑通真实浏览器 → 网关 → C++ → Redis/MySQL 的 PvE/PvP 流程及战绩核对。
-本分支性能压测尚未完成。**可复现的压力测试、过载恢复验证和容量报告已列为最终必交内容**；各阶段的实现边界和复现命令见 [DEVELOPMENT.md](DEVELOPMENT.md)。
+已增加直连 Go 机器人、原始指标采集和短时基线，修复了压测暴露的时间轮提前超时问题；
+[实测报告与原始证据](docs/benchmarks/stage10a/REPORT.md)。长期稳态、故障恢复与最终容量验收尚未完成。**可复现的压力测试、过载恢复验证和容量报告已列为最终必交内容**；各阶段的实现边界和复现命令见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ---
 
@@ -209,7 +210,7 @@ cd build && ctest -j4
 
 # 运行压测 (Go 机器人)
 cd robot
-go run . -addr 127.0.0.1:9000 -bots 100 -rate 50 -duration 30
+go run . -addr 127.0.0.1:9000 -scenario pve -bots 32 -rate 32 -duration 30s -drain 65s -output robot.json
 ```
 
 ---

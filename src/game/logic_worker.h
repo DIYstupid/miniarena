@@ -86,6 +86,8 @@ private:
 
     std::vector<int64_t> tick_durations_;
     int64_t tick_count_ = 0;
+    // Worker-owned, reset each Tick; exported only when metrics are enabled.
+    uint64_t metric_rooms_=0, metric_humans_=0, metric_npcs_=0, metric_commands_=0, metric_broadcasts_=0, metric_bytes_=0;
     std::queue<PendingOp> pending_ops_;
     mutable std::mutex pending_mtx_;
     std::condition_variable pending_cv_;

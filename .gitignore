@@ -30,7 +30,13 @@ Thumbs.db
 
 # Dependencies
 robot/vendor/
-docs/
+docs/*
+!docs/benchmarks/
+docs/benchmarks/*
+!docs/benchmarks/stage10a/
 
 web/node_modules/
 web/test-results/
+
+benchmarks/results/
+__pycache__/

@@ -658,6 +658,57 @@ server settlement retries remain memory-only and persistence remains synchronous
 Gateway limits do not bound every lobby/logic/storage queue. Mandatory stress/soak
 and failure-recovery acceptance remains the next stage.
 
+## Stage 10a: reproducible direct-TCP load baseline (2026-12-10)
+
+Implemented:
+
+1. Replaced the legacy Go bot loop: actual dial success accounting, continuous
+   state reading, bounded lifetime and joined read goroutines, idle connection
+   holding, real target selection and repeated PvP/PvE/mixed/reconnect scenarios.
+   Generated Go Protobuf bindings replace the handwritten partial field parser.
+2. Added fixed-size latency histograms, explicit offered/missed/written/observed
+   command counters and timeout/censor accounting. Histograms use nearest rank on
+   ordered buckets instead of indexing an unsorted sample vector. Empty samples
+   have no percentile; errors and unresolved work remain visible.
+3. Added per-entity input watermarks and opt-in worker raw CSV: actual Tick start
+   intervals, computation time, schedule lateness, room/entity counts, drained and
+   queued inputs, outgoing message and payload volume. A watermark confirms input
+   consideration, not successful combat damage.
+4. Added isolated Release benchmark orchestration, process CPU/RSS/fd sampling for
+   generator/server/MySQL/Redis, transaction row/win checks, source/binary identity,
+   original evidence retention and a deterministic report reducer. Predeclared
+   budgets are configuration, never adjusted retrospectively to pass a run.
+5. The initial repeated mixed workload exposed premature connection expiry. The
+   EventLoop advanced its 10ms wheel once per epoll iteration, so more I/O advanced
+   time faster. It now advances from elapsed steady-clock time before processing
+   new timers/refreshes. Timer callbacks now run after detaching expired entries,
+   avoiding iterator invalidation and deletion of a callback's newly rearmed ID.
+
+Validation and regression evidence:
+
+- A quiet connection with a 1000ms heartbeat deadline was removed after about
+  239ms of busy wakeups in the old code; the new regression failed before the fix
+  and passed afterward. The callback rearm/cancel regression also failed before
+  the fix and passed afterward. A wall-clock expiry regression confirms timeouts
+  still actually fire.
+- 19/19 local CTest entries pass, including the new network timer and input
+  watermark tests. EventLoop/TimerWheel/TickEngine/WorkerSimulation pass ASan/TSan.
+- Five Go tests pass under the race detector; four Python analysis unit tests pass.
+- Before the timer correction, 12/15 baseline runs passed and all three mixed-64
+  runs failed. After correction, all 15 baseline runs passed. Reconnect repetitions
+  were resumed as a complete fresh three-run set after interruption, with identical
+  server/generator binaries; the report records that provenance.
+- Single mixed-load steps at 256/1024/4096 clients all exceeded the predeclared
+  latency budget. The 4096-client step also failed drain/coverage/delivery checks;
+  it is explicitly not evidence of 4096 effective concurrent combat players.
+- Raw load results and their limits are documented in the Stage 10a report linked
+  from [benchmarks/README.md](benchmarks/README.md). Failed measurements are retained.
+
+This is the first measured stress-testing milestone, not final pressure acceptance.
+Long steady/soak runs, failure injection, sustained overload/recovery, separate host
+capacity verification and gateway saturation testing are still required. No cloud
+capacity is inferred from WSL loopback measurements.
+
 ## Next stages, in order
 
 1. Stage 2 ownership/lifecycle work is implemented and tested as described above.
@@ -676,9 +727,11 @@ and failure-recovery acceptance remains the next stage.
 6. Stage 9 implements the browser Canvas client and WS-to-TCP gateway and validates
    real PvE/PvP flows with isolated databases. Keep existing Go bots on direct TCP
    for server load tests; measure the gateway separately.
-7. Complete the mandatory load/stress/soak and fault-recovery acceptance above.
+7. Stage 10a adds measured direct-TCP baselines and fixes timer bugs found under
+   mixed load. Continue the mandatory load/stress/soak and fault-recovery acceptance above.
    Deliver bot scenarios, collection scripts, raw evidence, a capacity report and
    a controlled before/after optimization comparison.
 
-The browser client and gateway are implemented. Current-branch stress measurements
-and evidence-based performance optimization remain pending.
+The browser client and gateway are implemented. Initial direct-TCP measurements
+and the timer correction are implemented; full capacity and durability acceptance
+remain pending.

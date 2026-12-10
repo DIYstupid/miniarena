@@ -1,0 +1,1 @@
+{"repetitions":1,"warmup_seconds":1,"drain_seconds":10,"battle_ticks":100,"budgets":{"command_p99_ms":200,"tick_compute_p99_us":25000,"tick_interval_p99_us":70000,"errors":0},"cases":[{"name":"pve-8","scenario":"pve","bots":8,"rate":16,"commands":20,"duration_seconds":8},{"name":"reconnect-8","scenario":"reconnect","bots":8,"rate":16,"commands":20,"duration_seconds":8}]}

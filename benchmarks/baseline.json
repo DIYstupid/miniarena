@@ -1,0 +1,14 @@
+{
+  "repetitions": 3,
+  "warmup_seconds": 3,
+  "drain_seconds": 15,
+  "battle_ticks": 160,
+  "budgets": {"command_p99_ms": 150, "tick_compute_p99_us": 25000, "tick_interval_p99_us": 60000, "errors": 0},
+  "cases": [
+    {"name":"idle-32", "scenario":"idle", "bots":32, "rate":32, "commands":20, "duration_seconds":15},
+    {"name":"pvp-32", "scenario":"pvp", "bots":32, "rate":32, "commands":20, "duration_seconds":20},
+    {"name":"pve-32", "scenario":"pve", "bots":32, "rate":32, "commands":20, "duration_seconds":20},
+    {"name":"mixed-64", "scenario":"mixed", "bots":64, "rate":64, "commands":20, "duration_seconds":20},
+    {"name":"reconnect-32", "scenario":"reconnect", "bots":32, "rate":32, "commands":20, "duration_seconds":20}
+  ]
+}

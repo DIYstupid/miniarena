@@ -148,3 +148,14 @@ TEST(TimerWheelTest, ReplaceExistingTimer) {
     for (int i = 0; i < 4; ++i) tw.tick();
     EXPECT_EQ(count2, 1);
 }
+
+TEST(TimerWheelTest, ExpirationCallbackCanRemoveAndRearmItsOwnId) {
+    TimerWheel tw; int calls = 0;
+    tw.add(7, 10, [&](ConnectionId id) {
+        ++calls; tw.remove(id);
+        tw.add(id, 20, [&](ConnectionId) { ++calls; });
+    });
+    tw.tick(); EXPECT_EQ(calls, 1); EXPECT_EQ(tw.size(), 1);
+    tw.remove(7); EXPECT_EQ(tw.size(), 0);
+    tw.tick(); tw.tick(); EXPECT_EQ(calls, 1); EXPECT_EQ(tw.size(), 0);
+}
